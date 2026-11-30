@@ -5,7 +5,7 @@ require_relative 'support/agent_client_helpers'
 # token storage, calling the resource, refresh and disconnect, against a fake
 # resource server and a fake authorization server made of WebMock stubs.
 # Case ids (C1-C85) are the ones in the approved plan; there is no C83.
-# C86-C107 came out of review.
+# C86-C108 came out of review.
 module AgentClientHelpers # so the constants of the helpers are in scope below
   RSpec.describe KindeSdk::AgentClient do
     include AgentClientHelpers
@@ -1971,6 +1971,54 @@ module AgentClientHelpers # so the constants of the helpers are in scope below
         expect(token_requests("refresh_token").size).to eq(1)
       ensure
         stop_workers(release, slow, waiting)
+      end
+
+      it "C108: two session stores over one session take turns, so a sign-in attempt is taken once", :aggregate_failures do
+        entered = Queue.new
+        release = Queue.new
+        # A session whose first read is slow to answer, as a session backend can be.
+        session = Class.new do
+          def initialize(entered, release)
+            @data = {}
+            @entered = entered
+            @release = release
+            @reads = 0
+            @counting = Mutex.new
+          end
+
+          def [](key)
+            first = @counting.synchronize { (@reads += 1) == 1 }
+            value = @data[key]
+            if first
+              @entered << true
+              @release.pop
+            end
+            value
+          end
+
+          def []=(key, value)
+            @data[key] = value
+          end
+        end.new(entered, release)
+        session["kinde_agent_client"] = { "pending" => { KindeSdk::AgentClient::Storage.key(["state"]) => { "attempt" => 1 } } }
+
+        workers = Array.new(2) do
+          Thread.new { KindeSdk::AgentClient::SessionStore.new(session).delete("pending", ["state"]) }
+        end
+        begin
+          wait_for(entered, workers.find(&:alive?) || workers.first)
+          workers.each { |worker| settle(worker) }
+          release << true
+          taken = workers.map { |worker| worker.join(5) ? worker.value : raise("a store did not finish") }
+          expect(taken.compact).to eq([{ "attempt" => 1 }])
+        ensure
+          stop_workers(release, *workers)
+        end
+
+        # Another key of the same session is other data: it does not wait.
+        other = KindeSdk::AgentClient::SessionStore.new({}, key: "other")
+        expect(other.write("issuers", ["a"], "b")).to eq("b")
+        expect(other.inspect).not_to include("b\"")
       end
 
       it "C97: the built-in stores name their own data as the lock scope", :aggregate_failures do
