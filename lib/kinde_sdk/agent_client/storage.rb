@@ -157,7 +157,6 @@ module KindeSdk
 
         @session = session
         @key = key
-        @mutex = Mutex.new
       end
 
       # @param namespace [String]
@@ -166,7 +165,7 @@ module KindeSdk
       # @example
       #   store.read("pending", [state])
       def read(namespace, key)
-        @mutex.synchronize { data.dig(namespace.to_s, Storage.key(key)) }
+        locked { data.dig(namespace.to_s, Storage.key(key)) }
       end
 
       # Stores a value. Sign-in attempts older than ten minutes are dropped
@@ -179,7 +178,7 @@ module KindeSdk
       # @example
       #   store.write("issuers", [resource_url, "default"], issuer)
       def write(namespace, key, value)
-        @mutex.synchronize do
+        locked do
           updated = data.to_h do |name, entries|
             [name, entries.reject { |_key, entry| Storage.stale_pending?(name, entry) }]
           end
@@ -197,7 +196,7 @@ module KindeSdk
       # @example
       #   store.delete("tokens", [issuer, resource_url, "default"])
       def delete(namespace, key)
-        @mutex.synchronize do
+        locked do
           current = data
           entries = current[namespace.to_s]
           name = Storage.key(key)
@@ -220,10 +219,16 @@ module KindeSdk
 
       # @return [String] entry counts only; never a token, verifier or secret
       def inspect
-        "#<#{self.class.name} key=#{@key.inspect} #{@mutex.synchronize { Storage.summary(data) }}>".sub(/ >\z/, ">")
+        "#<#{self.class.name} key=#{@key.inspect} #{locked { Storage.summary(data) }}>".sub(/ >\z/, ">")
       end
 
       private
+
+      # One lock per session object and key, not per store: two stores over
+      # the same session change the same data.
+      def locked(&block)
+        KeyedLock.synchronize(["session_store", @session.object_id, @key], &block)
+      end
 
       def data
         stored = @session[@key]
