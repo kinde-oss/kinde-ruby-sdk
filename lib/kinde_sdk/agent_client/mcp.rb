@@ -216,7 +216,7 @@ module KindeSdk
 
       # @return [String] where things are kept; never a token, verifier or secret
       def inspect
-        "#<#{self.class.name} resource_url=#{@config.resource_url.inspect} account=#{@config.account.inspect} " \
+        "#<#{self.class.name} resource_url=#{Url.display(@config.resource_url).inspect} account=#{@config.account.inspect} " \
           "tokens=#{tokens.nil? ? 'nil' : '[present]'}>"
       end
 

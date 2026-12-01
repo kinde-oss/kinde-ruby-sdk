@@ -26,6 +26,7 @@ module AgentClientHelpers # so the constants of the helpers are in scope below
 
     before do
       freeze_clock(clock)
+      stub_dns
       KindeSdk::AgentClient::Discovery.reset_cache!
       stub_prm({ "resource" => RESOURCE, "authorization_servers" => [ISSUER], "scopes_supported" => %w[openid offline] })
       stub_metadata
@@ -181,6 +182,9 @@ module AgentClientHelpers # so the constants of the helpers are in scope below
       expect { provider.finish!("code" => CODE, "state" => state) }.to raise_error(flow_error)
 
       expect(provider.storage.inspect).not_to match(/#{ACCESS}|#{REFRESH}/)
+      keyed = KindeSdk::AgentClient::McpStorage.new(build_client(resource_url: "#{RESOURCE}?api_key=resource-key").config)
+      expect(keyed.inspect).to include("resource_url=#{RESOURCE.inspect}")
+      expect(keyed.inspect).not_to include("resource-key")
       expect(agent.token_info).to be_nil
 
       provider.clear_tokens!

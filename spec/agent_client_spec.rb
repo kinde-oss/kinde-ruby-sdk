@@ -5,7 +5,7 @@ require_relative 'support/agent_client_helpers'
 # token storage, calling the resource, refresh and disconnect, against a fake
 # resource server and a fake authorization server made of WebMock stubs.
 # Case ids (C1-C85) are the ones in the approved plan; there is no C83.
-# C86-C108 came out of review.
+# C86-C117 came out of review.
 module AgentClientHelpers # so the constants of the helpers are in scope below
   RSpec.describe KindeSdk::AgentClient do
     include AgentClientHelpers
@@ -32,6 +32,7 @@ module AgentClientHelpers # so the constants of the helpers are in scope below
     before do
       logs
       freeze_clock(clock)
+      stub_dns
       KindeSdk::AgentClient::Discovery.reset_cache!
       stub_kinde(valid: valid)
     end
@@ -229,34 +230,56 @@ module AgentClientHelpers # so the constants of the helpers are in scope below
           stub_prm({ "resource" => resource, "authorization_servers" => [ISSUER] })
 
           expect { client.authorization_url }
-            .to raise_error(discovery_error, /does not cover https:\/\/api\.example\.com\/mcp/), "resource #{resource.inspect}"
+            .to raise_error(discovery_error, /not for https:\/\/api\.example\.com\/mcp/), "resource #{resource.inspect}"
         end
         expect { client.authorization_url }.to raise_error(discovery_error, /other|invalid|api\.example\.com/)
         expect(requests(:get, METADATA)).to be_empty
       end
 
-      it "C7: refuses a resource path that does not cover resource_url", :aggregate_failures do
+      it "C7: refuses a resource path that is not resource_url", :aggregate_failures do
         ["https://api.example.com/other", "https://api.example.com/mc", "https://api.example.com/mcp/deeper"].each do |resource|
           stub_prm({ "resource" => resource, "authorization_servers" => [ISSUER] })
 
-          expect { client.authorization_url }.to raise_error(discovery_error, /does not cover/), "resource #{resource}"
+          expect { client.authorization_url }.to raise_error(discovery_error, /not for/), "resource #{resource}"
         end
         expect(requests(:get, METADATA)).to be_empty
       end
 
-      it "C8: accepts a parent path, the origin, a trailing slash and another host case", :aggregate_failures do
+      it "C8: refuses metadata for anything but resource_url itself: the token would be for another audience", :aggregate_failures do
         [
           "https://api.example.com/", "https://api.example.com", "https://api.example.com/mcp/",
-          "https://API.Example.com/mcp", "https://api.example.com:443/mcp"
+          "https://API.Example.com/mcp", "https://api.example.com:443/mcp", "#{RESOURCE}?tenant=1"
         ].each do |resource|
           stub_prm({ "resource" => resource, "authorization_servers" => [ISSUER] })
 
-          expect(client.authorization_url).to start_with(AUTHORIZE), "resource #{resource}"
+          expect { client.authorization_url }
+            .to raise_error(discovery_error, /Set resource_url to the resource exactly as its metadata names it/), "resource #{resource}"
+        end
+        expect(requests(:get, METADATA)).to be_empty
+
+        # A resource that names itself by a parent path is configured by that name; fetch takes the paths under it.
+        stub_prm({ "resource" => "https://api.example.com", "authorization_servers" => [ISSUER] }, url: PRM_ROOT)
+        parent = cimd_client(resource_url: "https://api.example.com")
+        expect(query_of(parent.authorization_url)["resource"]).to eq("https://api.example.com")
+      end
+
+      it "C109: keeps the query of resource_url on the well-known URL, and compares it", :aggregate_failures do
+        tenant = cimd_client(resource_url: "#{RESOURCE}?tenant=1")
+        asked = []
+        stub_request(:get, PRM).with(query: hash_including({})).to_return do |request|
+          asked << request.uri.query
+          json_response({ "resource" => "#{RESOURCE}?tenant=#{request.uri.query.to_s[/tenant=(\d+)/, 1]}", "authorization_servers" => [ISSUER] })
         end
 
-        deep = cimd_client(resource_url: "https://api.example.com/mcp/v1/")
-        stub_prm({ "resource" => RESOURCE, "authorization_servers" => [ISSUER] }, url: "#{PRM}/v1/")
-        expect(deep.authorization_url).to start_with(AUTHORIZE)
+        expect(query_of(tenant.authorization_url)["resource"]).to eq("#{RESOURCE}?tenant=1")
+        expect(asked).to eq(["tenant=1"])
+
+        # The document of another tenant is not this resource's.
+        other = cimd_client(resource_url: "#{RESOURCE}?tenant=2")
+        stub_request(:get, PRM).with(query: hash_including({}))
+                               .to_return(json_response({ "resource" => "#{RESOURCE}?tenant=1", "authorization_servers" => [ISSUER] }))
+        stub_prm({}, url: PRM_ROOT, status: 404)
+        expect { other.authorization_url }.to raise_error(discovery_error, /not for/)
       end
 
       it "C9: needs a non-empty authorization_servers list and uses its first entry", :aggregate_failures do
@@ -426,6 +449,32 @@ module AgentClientHelpers # so the constants of the helpers are in scope below
         client.authorization_url
         expect(requests(:get, METADATA).size).to eq(2)
         expect(requests(:get, PRM).size).to eq(3)
+      end
+
+      it "C115: keeps the metadata of at most 100 authorization servers, and none that is too old to be served", :aggregate_failures do
+        discovery = KindeSdk::AgentClient::Discovery
+        kept = -> { discovery.instance_variable_get(:@cache).keys }
+        150.times do |number|
+          discovery.cache("https://auth-#{number}.example.org", { "issuer" => number })
+          clock.advance(1)
+        end
+        expect(kept.call.size).to eq(100)
+        expect(kept.call.first).to eq("https://auth-50.example.org")
+        expect(discovery.cached("https://auth-149.example.org")).to eq("issuer" => 149)
+        expect(discovery.cached("https://auth-49.example.org")).to be_nil
+
+        # Storing one again drops no other, and makes it the newest.
+        discovery.cache("https://auth-60.example.org", { "issuer" => "again" })
+        expect(kept.call.size).to eq(100)
+        expect(kept.call.first).to eq("https://auth-50.example.org")
+        expect(kept.call.last).to eq("https://auth-60.example.org")
+        discovery.cache("https://auth-new.example.org", {})
+        expect(kept.call).to include("https://auth-60.example.org").and include("https://auth-new.example.org")
+        expect(kept.call).not_to include("https://auth-50.example.org")
+
+        clock.advance(300)
+        discovery.cache(ISSUER, server_metadata)
+        expect(kept.call).to eq([ISSUER])
       end
 
       it "C19: calls exactly the endpoints of the document, whatever their paths", :aggregate_failures do
@@ -1173,21 +1222,27 @@ module AgentClientHelpers # so the constants of the helpers are in scope below
         expect(stored_registration(store)).to be_nil
       end
 
-      it "C34: invalid_redirect_uri is reported with the server's description, word for word, and logged once", :aggregate_failures do
-        description = "Host agent.example.com is not trusted; add it to Trusted agent hosts"
+      it "C34: invalid_redirect_uri names the redirect URI; what the server wrote is in the error's fields only, and it is logged once", :aggregate_failures do
+        description = "Host agent.example.com is not trusted\nWARN forged line client_secret=#{DCR_SECRET}"
         stub_register({ "error" => "invalid_redirect_uri", "error_description" => description }, status: 400)
 
         expect { dcr_client.authorization_url }.to raise_error(registration_error) do |failure|
-          expect(failure.message).to eq(description)
+          expect(failure.message).to include("refused the redirect URI #{REDIRECT}").and include("#error_description")
+          expect(failure.message).not_to include("not trusted")
+          expect(failure.error).to eq("invalid_redirect_uri")
           expect(failure.error_description).to eq(description)
           expect(failure.status).to eq(400)
         end
         expect(logs.size).to eq(1)
         expect(logs.first.first).to eq(:warn)
-        expect(logs.first.last).to include(REDIRECT).and include("invalid_redirect_uri").and include(description)
+        expect(logs.first.last).to eq("Client registration for redirect URI #{REDIRECT} was refused with status 400")
 
-        stub_register({ "error" => "invalid_client_metadata" }, status: 400)
-        expect { dcr_client.authorization_url }.to raise_error(registration_error, /status 400: invalid_client_metadata/)
+        stub_register({ "error" => "invalid_client_metadata\nforged", "error_description" => description }, status: 400)
+        expect { dcr_client.authorization_url }.to raise_error(registration_error) do |failure|
+          expect(failure.message).to start_with("Client registration failed with status 400; ")
+          expect(failure.message).not_to match(/forged|not trusted|\n/)
+        end
+        expect(logs.map(&:last).join).not_to match(/forged|not trusted|\n/)
         stub_register("{}", status: 201)
         expect { dcr_client.authorization_url }.to raise_error(registration_error)
       end
@@ -1380,12 +1435,15 @@ module AgentClientHelpers # so the constants of the helpers are in scope below
         expect(store.read("pending", [state])).to be_nil
       end
 
-      it "C42: raises the error of the redirect with both fields, and uses up the state", :aggregate_failures do
-        params = { "state" => state, "error" => "access_denied", "error_description" => "The user said no" }
+      it "C42: raises the error of the redirect with both fields kept apart from the message, and uses up the state", :aggregate_failures do
+        params = { "state" => state, "error" => "access_denied\nforged", "error_description" => "The user said no\nWARN forged line" }
 
-        expect { client.handle_callback(params) }.to raise_error(oauth_error, /access_denied: The user said no/) do |failure|
-          expect(failure.error).to eq("access_denied")
-          expect(failure.error_description).to eq("The user said no")
+        # Anyone can write the query string of the callback: none of it is in the message.
+        expect { client.handle_callback(params) }.to raise_error(oauth_error) do |failure|
+          expect(failure.message).to start_with("The authorization server refused the sign-in; ")
+          expect(failure.message).not_to match(/access_denied|said no|forged|\n/)
+          expect(failure.error).to eq("access_denied\nforged")
+          expect(failure.error_description).to eq("The user said no\nWARN forged line")
           expect(failure.status).to be_nil
         end
         expect(token_requests).to be_empty
@@ -1498,8 +1556,20 @@ module AgentClientHelpers # so the constants of the helpers are in scope below
       it "C48: reports a refused code, and an answer without an access token, as an OAuth error", :aggregate_failures do
         stub_token_error("invalid_grant")
         state = query_of(client.authorization_url)["state"]
-        expect { client.handle_callback("code" => CODE, "state" => state) }
-          .to raise_error(oauth_error, /status 400: invalid_grant: The server said invalid_grant/)
+        expect { client.handle_callback("code" => CODE, "state" => state) }.to raise_error(oauth_error) do |failure|
+          expect(failure.message).to start_with("The token request failed with status 400; ")
+          expect(failure.message).not_to match(/invalid_grant|The server said/)
+          expect(failure.error).to eq("invalid_grant")
+          expect(failure.error_description).to eq("The server said invalid_grant")
+        end
+
+        # A server that repeats what it was sent does not get it into a log through the message.
+        stub_token({ "error" => "invalid_grant", "error_description" => "bad code #{CODE}\nWARN forged" }, status: 400)
+        state = query_of(client.authorization_url)["state"]
+        expect { client.handle_callback("code" => CODE, "state" => state) }.to raise_error(oauth_error) do |failure|
+          expect(failure.full_message(highlight: false)).not_to include(CODE)
+          expect(failure.message).not_to include("\n")
+        end
 
         [json_response({ "token_type" => "bearer" }), json_response("[]"), json_response("nope"), json_response(token_response, status: 201)].each do |answer|
           stub_request(:post, TOKEN).to_return(answer)
@@ -1516,8 +1586,8 @@ module AgentClientHelpers # so the constants of the helpers are in scope below
         sign_in(client)
 
         expect(stored_tokens(store)).to eq(
-          "access_token" => ACCESS, "refresh_token" => REFRESH, "expires_at" => NOW + 86_400, "scope" => "offline",
-          "requested_scopes" => ["offline"], "issuer" => ISSUER, "resource_url" => RESOURCE, "client_id" => CIMD
+          "access_token" => ACCESS, "refresh_token" => REFRESH, "expires_at" => NOW + 86_400, "issued_at" => NOW,
+          "scope" => "offline", "requested_scopes" => ["offline"], "issuer" => ISSUER, "resource_url" => RESOURCE, "client_id" => CIMD
         )
         expect(store.read("issuers", [RESOURCE, "default"])).to eq(ISSUER)
       end
@@ -1609,6 +1679,7 @@ module AgentClientHelpers # so the constants of the helpers are in scope below
       it "C50: with a query in resource_url, the path goes before the query", :aggregate_failures do
         stub_request(:any, %r{\Ahttps://api\.example\.com/mcp}).to_return(status: 204)
         tenant = cimd_client(storage: store, resource_url: "#{RESOURCE}?tenant=1")
+        stub_request(:get, "#{PRM}?tenant=1").to_return(json_response({ "resource" => "#{RESOURCE}?tenant=1", "authorization_servers" => [ISSUER] }))
         sign_in(tenant)
         # WebMock records a query with its parameters sorted, so the URLs are taken where they are sent.
         sent = []
@@ -1703,6 +1774,31 @@ module AgentClientHelpers # so the constants of the helpers are in scope below
         expect(token_requests("refresh_token").size).to eq(1)
         expect(resource_requests.map { |request| bearer_of(request) }).to eq([ACCESS, NEW_ACCESS])
         expect(stored_tokens(store)).to include("access_token" => NEW_ACCESS, "expires_at" => clock.now + 3600)
+      end
+
+      it "C113: a token issued for a minute or less is refreshed in the second half of its life, not before every call", :aggregate_failures do
+        stub_token(token_response("expires_in" => 30))
+        sign_in(client)
+        stub_refresh("expires_in" => 30, "access_token" => ACCESS)
+
+        3.times { expect(client.fetch.status).to eq(200) }
+        expect(client.connect.expires_at).to eq(clock.now + 30)
+        clock.advance(14)
+        client.fetch
+        expect(token_requests("refresh_token")).to be_empty
+
+        clock.advance(1)
+        client.fetch
+        expect(token_requests("refresh_token").size).to eq(1)
+        expect(stored_tokens(store)).to include("expires_at" => clock.now + 30, "issued_at" => clock.now)
+
+        # Tokens stored before issued_at was kept use the 60 seconds.
+        store.write("tokens", [ISSUER, RESOURCE, "default"], stored_tokens(store).except("issued_at").merge("expires_at" => clock.now + 61))
+        client.fetch
+        expect(token_requests("refresh_token").size).to eq(1)
+        clock.advance(1)
+        client.fetch
+        expect(token_requests("refresh_token").size).to eq(2)
       end
 
       it "C54: on a 401 refreshes once and sends the request once more", :aggregate_failures do
@@ -1820,7 +1916,10 @@ module AgentClientHelpers # so the constants of the helpers are in scope below
         sign_in(client)
         expire_access_token
         stub_token({ "error" => "server_error" }, status: 500)
-        expect { client.fetch }.to raise_error(oauth_error, /status 500: server_error/) { |failure| expect(failure.status).to eq(500) }
+        expect { client.fetch }.to raise_error(oauth_error, /status 500; /) do |failure|
+          expect(failure.status).to eq(500)
+          expect(failure.error).to eq("server_error")
+        end
         expect(stored_tokens(store)).to include("access_token" => ACCESS, "refresh_token" => REFRESH)
 
         stub_request(:post, TOKEN).to_timeout
@@ -2147,6 +2246,74 @@ module AgentClientHelpers # so the constants of the helpers are in scope below
         expect(client.fetch.status).to eq(200)
         expect(resource_requests.map { |request| bearer_of(request) }).to eq([nil, ACCESS])
         expect(store.read("issuers", [RESOURCE, "default"])).to eq(ISSUER)
+      end
+
+      describe "the scopes of a sign-in that follows a 401" do
+        def stub_challenge(header)
+          stub_request(:any, RESOURCE).to_return(status: 401, headers: { "WWW-Authenticate" => header })
+        end
+
+        def asked_scopes
+          query_of(sign_in_needed { client.fetch }.authorization_url)["scope"]
+        end
+
+        it "C114: are the configured ones and the scope of the challenge", :aggregate_failures do
+          stub_challenge(%(Bearer resource_metadata="#{PRM}", scope="files:read files:write offline"))
+          stub_prm({ "resource" => RESOURCE, "authorization_servers" => [ISSUER], "scopes_supported" => %w[admin] })
+          expect(asked_scopes).to eq("offline files:read files:write")
+
+          # They are remembered with the tokens, and asked for again when those are refused.
+          stub_token(token_response("refresh_token" => nil))
+          state = store.read("pending", [query_of(sign_in_needed { client.fetch }.authorization_url)["state"]])
+          expect(state["scopes"]).to eq(%w[offline files:read files:write])
+          sign_in(client, scopes: %w[offline files:read])
+          stub_challenge(%(Bearer error="invalid_token", resource_metadata="#{PRM}", scope="files:delete"))
+          expect(asked_scopes).to eq("offline files:read files:delete")
+        end
+
+        it "C114: without a scope in the challenge, are the configured ones and the resource's scopes_supported", :aggregate_failures do
+          stub_challenge(%(Bearer resource_metadata="#{PRM}"))
+          stub_prm({ "resource" => RESOURCE, "authorization_servers" => [ISSUER], "scopes_supported" => ["files:read", "offline", 7, "two words", ""] })
+          expect(asked_scopes).to eq("offline files:read")
+
+          [nil, "files:read", {}].each do |supported|
+            stub_prm({ "resource" => RESOURCE, "authorization_servers" => [ISSUER], "scopes_supported" => supported }.compact)
+            expect(asked_scopes).to eq("offline"), supported.inspect
+          end
+
+          # A sign-in that no 401 asked for uses the configured scopes.
+          stub_prm({ "resource" => RESOURCE, "authorization_servers" => [ISSUER], "scopes_supported" => %w[files:read] })
+          expect(query_of(client.authorization_url)["scope"]).to eq("offline")
+          expect(query_of(sign_in_needed { client.connect }.authorization_url)["scope"]).to eq("offline")
+        end
+      end
+
+      it "C116: tokens of an authorization server the resource used before are deleted once it is signed in at another", :aggregate_failures do
+        sign_in(client)
+        moved = "https://auth.example.org"
+        stub_prm({ "resource" => RESOURCE, "authorization_servers" => [moved] })
+        stub_metadata(
+          server_metadata("issuer" => moved, "authorization_endpoint" => "#{moved}/authorize", "token_endpoint" => "#{moved}/token",
+                          "revocation_endpoint" => nil),
+          url: "#{moved}/.well-known/oauth-authorization-server"
+        )
+        stub_token(token_response("access_token" => NEW_ACCESS), url: "#{moved}/token")
+
+        # Until the sign-in at the new one is finished, the old tokens stay.
+        state = query_of(client.authorization_url)["state"]
+        expect(stored_tokens(store)).to include("access_token" => ACCESS)
+        client.handle_callback("code" => CODE, "state" => state)
+
+        expect(store.read("issuers", [RESOURCE, "default"])).to eq(moved)
+        expect(stored_tokens(store)).to be_nil
+        expect(stored_tokens(store, issuer: moved)).to include("access_token" => NEW_ACCESS)
+
+        # So a sign-out leaves nothing that comes back when the resource names the first server again.
+        client.disconnect
+        stub_prm
+        expect(stored_tokens(store, issuer: moved)).to be_nil
+        sign_in_needed { client.connect }
+        expect(client.token_info).to be_nil
       end
 
       it "C64: drops tokens of an authorization server the resource no longer names", :aggregate_failures do
@@ -2620,6 +2787,26 @@ module AgentClientHelpers # so the constants of the helpers are in scope below
           expect(token_requests("refresh_token")).to be_empty
         end
 
+        it "C113: are used without another refresh when they are close to their expiry but still good", :aggregate_failures do
+          sign_in(client)
+          clock.advance(86_400)
+          # What a caller finds when it waited for someone else's refresh of a short-lived token.
+          replacement = stored_tokens(store).merge("access_token" => NEW_ACCESS, "refresh_token" => NEW_REFRESH,
+                                                   "expires_at" => clock.now + 10, "issued_at" => clock.now - 50)
+          stub_metadata_with_sign_in_meanwhile(store, replacement)
+
+          expect(client.connect.expires_at).to eq(clock.now + 10)
+          expect(token_requests("refresh_token")).to be_empty
+
+          # Once they have expired they are refreshed.
+          sign_in(client)
+          clock.advance(86_400)
+          stub_metadata_with_sign_in_meanwhile(store, replacement.merge("expires_at" => clock.now, "issued_at" => clock.now - 60))
+          stub_refresh("expires_in" => 900)
+          expect(client.connect.expires_at).to eq(clock.now + 900)
+          expect(token_requests("refresh_token").map { |request| form_of(request)["refresh_token"] }).to eq([NEW_REFRESH])
+        end
+
         it "C105: are never reported when they have expired: they are refreshed, or deleted for a new sign-in", :aggregate_failures do
           stub_token(token_response("refresh_token" => nil, "expires_in" => 600))
           sign_in(client)
@@ -2736,6 +2923,142 @@ module AgentClientHelpers # so the constants of the helpers are in scope below
 
         expect(requests.map { |request| request.uri.scheme }.uniq).to eq(["https"])
         expect(requests.map { |request| request.uri.host }).not_to include("auth.example.org")
+      end
+
+      it "C110: a resource on the public internet cannot send the agent to a private or loopback address", :aggregate_failures do
+        internal = "https://auth.internal.example"
+        metadata_url = "#{internal}/.well-known/oauth-authorization-server"
+        ["10.0.0.7", "127.0.0.1", "169.254.169.254", "192.168.1.5", "172.20.0.3", "100.64.0.9", "::1", "fd00::5", "fe80::1%en0",
+         "::ffff:10.0.0.7", "0.0.0.0", ["203.0.113.9", "10.0.0.7"], "not-an-address"].each do |address|
+          stub_dns("auth.internal.example" => address)
+          stub_prm({ "resource" => RESOURCE, "authorization_servers" => [internal] })
+
+          expect { client.authorization_url }
+            .to raise_error(discovery_error, /#{Regexp.escape(metadata_url)} is refused: it is on a private or loopback address/), address.inspect
+        end
+        expect(requests.map { |request| request.uri.host }).not_to include("auth.internal.example")
+
+        # The same for an endpoint of an authorization server that is itself public.
+        stub_dns("vault.internal.example" => "10.1.2.3")
+        stub_prm
+        stub_metadata(server_metadata("token_endpoint" => "https://vault.internal.example/token"))
+        state = query_of(client.authorization_url)["state"]
+        expect { client.handle_callback("code" => CODE, "state" => state) }.to raise_error(discovery_error, /private or loopback/)
+        KindeSdk::AgentClient::Discovery.reset_cache!
+        stub_metadata(server_metadata("registration_endpoint" => "https://vault.internal.example/register",
+                                      "client_id_metadata_document_supported" => nil))
+        expect { dcr_client.authorization_url }.to raise_error(discovery_error, /private or loopback/)
+        expect(requests.map { |request| request.uri.host }).not_to include("vault.internal.example")
+
+        # A host that does not resolve is not reached, and is not an address problem.
+        stub_dns("yourbiz.kinde.com" => :unknown)
+        KindeSdk::AgentClient::Discovery.reset_cache!
+        expect { client.authorization_url }.to raise_error(unavailable_error, /could not be reached/)
+      end
+
+      it "C110: a resource inside a private network may name servers inside it", :aggregate_failures do
+        stub_dns("api.example.com" => "10.0.0.5", "yourbiz.kinde.com" => "10.0.0.6")
+
+        expect(sign_in(client).scopes).to eq(["offline"])
+        expect(client.fetch.status).to eq(200)
+        expect(client.config.private_resource?).to be(true)
+
+        # A resource whose name does not resolve is not taken for a private one.
+        stub_dns("api.example.com" => :unknown, "yourbiz.kinde.com" => "10.0.0.6")
+        expect(client.config.private_resource?).to be(false)
+      end
+
+      it "C110: connects to the address that was checked, and to no other the name may resolve to later", :aggregate_failures do
+        stub_dns("api.example.com" => ["2001:db8::7", "203.0.113.20"], "yourbiz.kinde.com" => "203.0.113.30")
+        pinned = {}
+        adapter = KindeSdk::AgentClient::Http::PinnedAdapter
+        allow(adapter).to receive(:call).and_wrap_original do |original, uri, options|
+          http = original.call(uri, options)
+          pinned[uri.host] = http.ipaddr
+          http
+        end
+
+        sign_in(client)
+
+        # An IPv4 address when the name has one.
+        expect(pinned).to eq("api.example.com" => "203.0.113.20", "yourbiz.kinde.com" => "203.0.113.30")
+      end
+
+      it "C110: uses the resource_metadata URL of a challenge only on the origin of the resource", :aggregate_failures do
+        ["https://other.example.com/prm.json", "https://api.example.com:8443/prm.json", "https://api.example.com.evil.example/prm"].each do |url|
+          stub_resource(challenge_metadata: "#{url}?key=1")
+
+          expect { client.fetch }.to raise_error(discovery_error) do |failure|
+            expect(failure.message).to include("resource_metadata URL #{url} is refused: it is not on the origin of #{RESOURCE}")
+            expect(failure.message).not_to include("key=1")
+          end
+        end
+        expect(requests.map { |request| request.uri.host }.uniq).to eq(["api.example.com"])
+      end
+
+      it "C111: a call to an authorization server ends after 5 seconds in all, however slowly the answer comes", :aggregate_failures do
+        stub_const("KindeSdk::AgentClient::Http::TIMEOUT_SECONDS", 0.2)
+        stub_request(:get, METADATA).to_return do |_request|
+          sleep 1
+          json_response(server_metadata)
+        end
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+        expect { client.authorization_url }.to raise_error(unavailable_error, /#{Regexp.escape(METADATA)} could not be reached/)
+        expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 0.9
+
+        # The name lookup is inside the same limit.
+        allow(KindeSdk::AgentClient::Network).to receive(:addresses) do |_host|
+          sleep 1
+          [PUBLIC_ADDRESS]
+        end
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        expect { client.authorization_url }.to raise_error(unavailable_error)
+        expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 0.9
+      end
+
+      it "C111: reads at most a megabyte of a metadata, registration or token answer", :aggregate_failures do
+        limit = KindeSdk::AgentClient::Http::MAX_BYTES
+        expect(limit).to eq(1_048_576)
+        huge = JSON.generate(server_metadata("padding" => "x" * limit))
+
+        stub_request(:get, METADATA).to_return(json_response(huge))
+        expect { client.authorization_url }.to raise_error(unavailable_error, /answered with more than #{limit} bytes/)
+
+        stub_metadata
+        stub_request(:post, REGISTER).to_return(json_response(JSON.generate(registration_response("padding" => "x" * limit)), status: 201))
+        expect { dcr_client.authorization_url }.to raise_error(unavailable_error, /more than/)
+        expect(stored_registration(store)).to be_nil
+
+        state = query_of(client.authorization_url)["state"]
+        stub_request(:post, TOKEN).to_return(json_response(JSON.generate(token_response("padding" => "x" * limit))))
+        expect { client.handle_callback("code" => CODE, "state" => state) }.to raise_error(unavailable_error, /more than/)
+        expect(client.token_info).to be_nil
+
+        # Just under the limit is read, and the resource itself is not limited.
+        KindeSdk::AgentClient::Discovery.reset_cache!
+        stub_request(:get, METADATA).to_return(json_response(JSON.generate(server_metadata("padding" => "x" * (limit - 2000)))))
+        stub_token
+        sign_in(client)
+        stub_request(:get, RESOURCE).to_return(status: 200, body: "y" * (limit + 10))
+        expect(client.fetch.body.bytesize).to eq(limit + 10)
+      end
+
+      it "C112: inspect shows URLs without their query and userinfo", :aggregate_failures do
+        agent = KindeSdk::AgentClient.new(
+          resource_url: "#{RESOURCE}?api_key=resource-key", redirect_uri: "https://user:redirect-password@agent.example.com/cb?t=redirect-key",
+          client_id: "pre-registered", issuer: "#{ISSUER}?k=issuer-key", client_metadata_url: CIMD
+        )
+
+        [agent.inspect, agent.config.inspect, agent.config.to_s].each do |text|
+          expect(text).not_to match(/resource-key|redirect-password|redirect-key|issuer-key|user:/)
+          expect(text).to include("resource_url=#{RESOURCE.inspect}")
+        end
+        expect(agent.config.inspect).to include('redirect_uri="https://agent.example.com/cb"').and include("issuer=#{ISSUER.inspect}")
+                                    .and include("client_metadata_url=#{CIMD.inspect}")
+        expect(client.config.inspect).to include("issuer=nil")
+        # The values themselves are unchanged.
+        expect(agent.config.resource_url).to eq("#{RESOURCE}?api_key=resource-key")
       end
 
       it "C76: refuses a token endpoint that became insecure in the stored sign-in attempt" do
@@ -2882,9 +3205,9 @@ module AgentClientHelpers # so the constants of the helpers are in scope below
       it "C78: never follows a redirect, never turns TLS verification off, and uses a 5 second timeout for the authorization server", :aggregate_failures do
         calls = []
         %i[get post].each do |verb|
-          allow(HTTParty).to receive(verb).and_wrap_original do |original, url, **options|
+          allow(HTTParty).to receive(verb).and_wrap_original do |original, url, **options, &block|
             calls << [verb, url, options]
-            original.call(url, **options)
+            original.call(url, **options, &block)
           end
         end
 
@@ -3182,6 +3505,13 @@ module AgentClientHelpers # so the constants of the helpers are in scope below
         expect(section).to match(/give it a `lock_scope` method/)
         expect(section).to match(/Two requests of one browser session that overlap.*one after another/m)
         expect(section).to match(/in the second half of its life/)
+        expect(section).to match(/cannot send the agent into your network.*only on the origin of `resource_url`.*resolves to a loopback, private/m)
+        expect(section).to match(/5 seconds in all and reads at most 1 MB/)
+        expect(section).to match(/must be the resource exactly as its metadata names it, query included/)
+        expect(section).to match(/the `scope` of the challenge.*`scopes_supported` of the resource's metadata/m)
+        expect(section).to match(/only in `error` and `error_description`.*untrusted text/m)
+        expect(section).to match(/tokens of the old one are deleted once the user has signed in at the new one/)
+        expect(section).to match(/single use within one request only.*whose `delete` is atomic/m)
       end
 
       it "C85: every public method of the new files has a YARD comment with a tag", :aggregate_failures do

@@ -88,7 +88,9 @@ module KindeSdk
 
         if (error = param(params, "error"))
           description = param(params, "error_description")
-          raise OAuthError.new(["The authorization server refused the sign-in", error, description].compact.join(": "),
+          # Both come from the query string of the callback, which anyone
+          # can write: they are not put in the message.
+          raise OAuthError.new("The authorization server refused the sign-in; #{OAuthError::DETAILS}",
                                error: error, error_description: description)
         end
 

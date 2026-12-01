@@ -10,6 +10,8 @@ module KindeSdk
     # @api private
     class Discovery
       CACHE_SECONDS = 300
+      # The most authorization servers whose metadata is kept at one time.
+      CACHE_ENTRIES = 100
       RESOURCE_WELL_KNOWN = "/.well-known/oauth-protected-resource"
       SERVER_WELL_KNOWN = "/.well-known/oauth-authorization-server"
       OPENID_WELL_KNOWN = "/.well-known/openid-configuration"
@@ -38,7 +40,16 @@ module KindeSdk
 
         # @api private
         def cache(issuer, document)
-          @mutex.synchronize { @cache[issuer] = [document, Clock.now] }
+          @mutex.synchronize do
+            now = Clock.now
+            # Documents that are too old to be served are dropped, and the
+            # oldest ones when there are still too many: a process that
+            # meets many authorization servers does not keep them all.
+            @cache.delete(issuer)
+            @cache.delete_if { |_issuer, (_document, stored_at)| now - stored_at >= CACHE_SECONDS }
+            @cache.shift while @cache.size >= CACHE_ENTRIES
+            @cache[issuer] = [document, now]
+          end
           document
         end
 
@@ -106,7 +117,7 @@ module KindeSdk
       def protected_resource_metadata(resource_metadata_url = nil)
         document =
           if resource_metadata_url
-            Http.get_json(self.class.secure!(resource_metadata_url, "resource_metadata URL", loopback: @loopback))
+            get_json(challenge_url!(resource_metadata_url))
           else
             first_document(resource_metadata_candidates)
           end
@@ -153,17 +164,37 @@ module KindeSdk
 
       def first_document(urls)
         urls.each do |url|
-          document = Http.get_json(self.class.secure!(url, "metadata URL", loopback: @loopback))
+          document = get_json(self.class.secure!(url, "metadata URL", loopback: @loopback))
           return document if document
         end
         nil
       end
 
+      def get_json(url)
+        Http.get_json(url, allow_private: @config.method(:private_resource?))
+      end
+
+      # The metadata URL of a challenge is used only on the origin of the
+      # resource: the resource's metadata is served by the resource (RFC 9728
+      # section 3), and a challenge must not send the agent to another host.
+      def challenge_url!(url)
+        self.class.secure!(url, "resource_metadata URL", loopback: @loopback)
+        return url if Url.same_origin?(Url.parse(url), @resource)
+
+        raise DiscoveryError,
+              "The resource_metadata URL #{Url.display(url)} is refused: it is not on the origin of " \
+              "#{Url.display(@config.resource_url)}"
+      end
+
+      # RFC 9728 section 3.1: the well-known part goes before the path, and
+      # the query of the resource stays. The root document is tried last; it
+      # can only be for the resource when the resource has no path.
       def resource_metadata_candidates
         origin = Url.origin(@resource)
-        path = @resource.path
+        path = @resource.path == "/" ? "" : @resource.path
+        query = @resource.query ? "?#{@resource.query}" : ""
         root = "#{origin}#{RESOURCE_WELL_KNOWN}"
-        path.empty? || path == "/" ? [root] : ["#{root}#{path}", root]
+        ["#{root}#{path}#{query}", "#{root}#{path}", root].uniq
       end
 
       # RFC 8414 path insertion first; "<issuer>/.well-known/..." only last.
@@ -176,13 +207,17 @@ module KindeSdk
         ["#{origin}#{SERVER_WELL_KNOWN}#{path}", "#{origin}#{OPENID_WELL_KNOWN}#{path}", "#{origin}#{path}#{OPENID_WELL_KNOWN}"]
       end
 
+      # The document has to be for exactly +resource_url+ (RFC 9728 section
+      # 3.3): that URL is what the agent sends as +resource+ when it asks
+      # for a token, so a token for any other identifier, a parent path
+      # included, would be for another audience than the one asked for.
       def validate_resource!(document)
-        advertised = Url.parse(document["resource"])
-        return if advertised && Url.same_origin?(advertised, @resource) && Url.path_covers?(advertised.path, @resource.path)
+        return if document["resource"] == @config.resource_url
 
         raise DiscoveryError,
-              "The protected resource metadata is for #{Url.display(document['resource'])}, which does not cover " \
-              "#{Url.display(@config.resource_url)}"
+              "The protected resource metadata is for #{Url.display(document['resource'])}, not for " \
+              "#{Url.display(@config.resource_url)}. Set resource_url to the resource exactly as its metadata " \
+              "names it (query included); fetch takes the paths under it"
       end
 
       def validate_server!(document, issuer)
