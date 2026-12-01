@@ -40,6 +40,8 @@ module KindeSdk
       attr_reader :storage
       # @return [String] which user's tokens this client holds
       attr_reader :account
+      # @return [Boolean] whether the application allowed private network addresses
+      attr_reader :allow_private_network
 
       # @param resource_url [String] https, or http on localhost, 127.0.0.1 or
       #   [::1]; no userinfo ("user:password@")
@@ -55,13 +57,20 @@ module KindeSdk
       # @param scopes [Array<String>, String] a list, or one space-separated String
       # @param storage [#read, #write, #delete, nil] defaults to a new {MemoryStore}
       # @param account [String]
+      # @param allow_private_network [Boolean] see {#private_network_allowed?}
       # @raise [ArgumentError] for a missing or invalid value
       def initialize(resource_url:, redirect_uri:, client_metadata_url: nil, client_id: nil, client_secret: nil,
                      issuer: nil, client_name: DEFAULT_CLIENT_NAME, scopes: DEFAULT_SCOPES, storage: nil,
-                     account: DEFAULT_ACCOUNT)
+                     account: DEFAULT_ACCOUNT, allow_private_network: false)
         @resource_url = url!(:resource_url, resource_url)
         raise ArgumentError, "resource_url must not contain userinfo" if Url.parse(@resource_url).userinfo
         @loopback_resource = Url.loopback?(Url.parse(@resource_url))
+        unless [true, false].include?(allow_private_network)
+          raise ArgumentError, "allow_private_network must be true or false"
+        end
+        @allow_private_network = allow_private_network
+        @private_network_allowed = allow_private_network || @loopback_resource ||
+                                   Network.private_literal?(Url.parse(@resource_url).hostname)
         @redirect_uri = url!(:redirect_uri, redirect_uri)
         @client_metadata_url = client_metadata_url!(client_metadata_url)
         @client_id = optional_string(:client_id, client_id)
@@ -92,16 +101,18 @@ module KindeSdk
         @loopback_resource
       end
 
-      # Whether +resource_url+ is on a loopback or private network address,
-      # by its name or by what the name resolves to. Only then may the
-      # resource and its authorization server send the agent to such an
-      # address: a resource on the public internet may not.
+      # Whether the resource and its authorization server may send the agent
+      # to a loopback or private network address: when +resource_url+ is
+      # written with a loopback host or a private IP address, or
+      # +allow_private_network+ is set. What the host name of +resource_url+
+      # resolves to does not count: whoever runs the resource decides that,
+      # and could change it after the first request.
       #
       # @return [Boolean]
       # @example
-      #   agent.config.private_resource? # => false for "https://api.example.com/mcp"
-      def private_resource?
-        loopback_resource? || Network.private_host?(Url.parse(resource_url).hostname.to_s)
+      #   agent.config.private_network_allowed? # => false for "https://api.example.com/mcp"
+      def private_network_allowed?
+        @private_network_allowed
       end
 
       # @return [String] the settings without the client secret; URLs

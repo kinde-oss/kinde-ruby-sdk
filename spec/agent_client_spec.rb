@@ -5,7 +5,7 @@ require_relative 'support/agent_client_helpers'
 # token storage, calling the resource, refresh and disconnect, against a fake
 # resource server and a fake authorization server made of WebMock stubs.
 # Case ids (C1-C85) are the ones in the approved plan; there is no C83.
-# C86-C117 came out of review.
+# C86-C119 came out of review.
 module AgentClientHelpers # so the constants of the helpers are in scope below
   RSpec.describe KindeSdk::AgentClient do
     include AgentClientHelpers
@@ -2248,6 +2248,44 @@ module AgentClientHelpers # so the constants of the helpers are in scope below
         expect(store.read("issuers", [RESOURCE, "default"])).to eq(ISSUER)
       end
 
+      it "C119: the clean-up after a change of authorization server leaves tokens a later sign-in stored at the old one", :aggregate_failures do
+        moved = "https://auth.example.org"
+        pointer = [RESOURCE, "default"]
+        # A store in which, just after the pointer is moved, another sign-in finishes at the first server again.
+        racing = Class.new(KindeSdk::AgentClient::MemoryStore) do
+          attr_accessor :meanwhile
+
+          def write(namespace, key, value)
+            written = super
+            if namespace == "issuers" && meanwhile
+              action = meanwhile
+              self.meanwhile = nil
+              action.call
+            end
+            written
+          end
+        end.new
+        agent = cimd_client(storage: racing)
+        sign_in(agent)
+        newer = stored_tokens(racing).merge("access_token" => NEW_ACCESS)
+        stub_prm({ "resource" => RESOURCE, "authorization_servers" => [moved] })
+        stub_metadata(
+          server_metadata("issuer" => moved, "authorization_endpoint" => "#{moved}/authorize", "token_endpoint" => "#{moved}/token"),
+          url: "#{moved}/.well-known/oauth-authorization-server"
+        )
+        stub_token(url: "#{moved}/token")
+        state = query_of(agent.authorization_url)["state"]
+        racing.meanwhile = lambda do
+          racing.write("tokens", [ISSUER, RESOURCE, "default"], newer)
+          racing.write("issuers", pointer, ISSUER)
+        end
+
+        agent.handle_callback("code" => CODE, "state" => state)
+
+        expect(racing.read("issuers", pointer)).to eq(ISSUER)
+        expect(stored_tokens(racing)).to eq(newer)
+      end
+
       describe "the scopes of a sign-in that follows a 401" do
         def stub_challenge(header)
           stub_request(:any, RESOURCE).to_return(status: 401, headers: { "WWW-Authenticate" => header })
@@ -2269,6 +2307,24 @@ module AgentClientHelpers # so the constants of the helpers are in scope below
           sign_in(client, scopes: %w[offline files:read])
           stub_challenge(%(Bearer error="invalid_token", resource_metadata="#{PRM}", scope="files:delete"))
           expect(asked_scopes).to eq("offline files:read files:delete")
+        end
+
+        it "C114: are kept when the refresh that the 401 starts ends in a sign-in", :aggregate_failures do
+          sign_in(client)
+          stub_challenge(%(Bearer error="invalid_token", resource_metadata="#{PRM}", scope="files:read"))
+          stub_token_error("invalid_grant")
+
+          expect(asked_scopes).to eq("offline files:read")
+          expect(token_requests("refresh_token").size).to eq(1)
+          expect(stored_tokens(store)).to be_nil
+
+          # Also when the registration is refused at that refresh and the agent registers again.
+          stub_token
+          sign_in(dcr_client)
+          stub_token_error("invalid_client", status: 401)
+          error = sign_in_needed { dcr_client.fetch }
+          expect(query_of(error.authorization_url)["scope"]).to eq("offline files:read")
+          expect(requests(:post, REGISTER).size).to eq(2)
         end
 
         it "C114: without a scope in the challenge, are the configured ones and the resource's scopes_supported", :aggregate_failures do
@@ -2956,29 +3012,60 @@ module AgentClientHelpers # so the constants of the helpers are in scope below
         expect { client.authorization_url }.to raise_error(unavailable_error, /could not be reached/)
       end
 
-      it "C110: a resource inside a private network may name servers inside it", :aggregate_failures do
+      it "C110: a resource inside a private network may name servers inside it when the application says so", :aggregate_failures do
         stub_dns("api.example.com" => "10.0.0.5", "yourbiz.kinde.com" => "10.0.0.6")
+        internal = cimd_client(storage: store, allow_private_network: true)
 
-        expect(sign_in(client).scopes).to eq(["offline"])
-        expect(client.fetch.status).to eq(200)
-        expect(client.config.private_resource?).to be(true)
+        expect(sign_in(internal).scopes).to eq(["offline"])
+        expect(internal.fetch.status).to eq(200)
+        expect(internal.config.private_network_allowed?).to be(true)
+        expect(internal.config.allow_private_network).to be(true)
+        expect { build_client(allow_private_network: "yes") }.to raise_error(ArgumentError, /allow_private_network must be true or false/)
 
-        # A resource whose name does not resolve is not taken for a private one.
-        stub_dns("api.example.com" => :unknown, "yourbiz.kinde.com" => "10.0.0.6")
-        expect(client.config.private_resource?).to be(false)
+        # Or when resource_url is written with a private IP address or a loopback host.
+        ["https://10.0.0.5/mcp", "https://[fd00::5]/mcp", "https://192.168.1.9:8443/mcp", "http://localhost:3001/mcp"].each do |url|
+          expect(build_client(resource_url: url).config.private_network_allowed?).to be(true), url
+        end
+        ["https://203.0.113.9/mcp", "https://[2001:db8::7]/mcp", RESOURCE].each do |url|
+          expect(build_client(resource_url: url).config.private_network_allowed?).to be(false), url
+        end
+      end
+
+      it "C118: what the host name of the resource resolves to does not open the private network", :aggregate_failures do
+        # Whoever runs the resource decides what its name resolves to, and can change it at any moment.
+        stub_dns("api.example.com" => ["203.0.113.9", "10.0.0.5"], "vault.internal.example" => "10.1.2.3")
+        stub_prm({ "resource" => RESOURCE, "authorization_servers" => ["https://vault.internal.example"] })
+        expect(client.config.private_network_allowed?).to be(false)
+
+        expect { client.authorization_url }.to raise_error(discovery_error, /private or loopback address.*allow_private_network is set/)
+        expect(requests).to be_empty
+
+        # A public resource that turns private later does not unlock a private token endpoint either.
+        stub_dns("vault.internal.example" => "10.1.2.3")
+        stub_prm
+        stub_metadata(server_metadata("token_endpoint" => "https://vault.internal.example/token"))
+        state = query_of(client.authorization_url)["state"]
+        stub_dns("api.example.com" => "10.0.0.5", "vault.internal.example" => "10.1.2.3")
+        expect { client.handle_callback("code" => CODE, "state" => state) }.to raise_error(discovery_error, /private or loopback/)
+        expect(requests.map { |request| request.uri.host }).not_to include("vault.internal.example")
       end
 
       it "C110: connects to the address that was checked, and to no other the name may resolve to later", :aggregate_failures do
         stub_dns("api.example.com" => ["2001:db8::7", "203.0.113.20"], "yourbiz.kinde.com" => "203.0.113.30")
         pinned = {}
+        retries = []
         adapter = KindeSdk::AgentClient::Http::PinnedAdapter
         allow(adapter).to receive(:call).and_wrap_original do |original, uri, options|
           http = original.call(uri, options)
           pinned[uri.host] = http.ipaddr
+          retries << http.max_retries
           http
         end
 
         sign_in(client)
+
+        # A GET that is sent again would be read after what came of the first one.
+        expect(retries.uniq).to eq([0])
 
         # An IPv4 address when the name has one.
         expect(pinned).to eq("api.example.com" => "203.0.113.20", "yourbiz.kinde.com" => "203.0.113.30")
@@ -3507,6 +3594,8 @@ module AgentClientHelpers # so the constants of the helpers are in scope below
         expect(section).to match(/in the second half of its life/)
         expect(section).to match(/cannot send the agent into your network.*only on the origin of `resource_url`.*resolves to a loopback, private/m)
         expect(section).to match(/5 seconds in all and reads at most 1 MB/)
+        expect(section).to match(/`allow_private_network: true`.*resolves to does not count.*opened by the user's browser/m)
+        expect(section).to match(/replaces the tokens the other one stored/)
         expect(section).to match(/must be the resource exactly as its metadata names it, query included/)
         expect(section).to match(/the `scope` of the challenge.*`scopes_supported` of the resource's metadata/m)
         expect(section).to match(/only in `error` and `error_description`.*untrusted text/m)

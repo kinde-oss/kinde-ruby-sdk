@@ -61,9 +61,12 @@ module KindeSdk
     end
 
     # Errors raised by the agent-client helpers (see lib/kinde_sdk/agent_client.rb).
-    # Messages are fixed text, a status code and URLs without their query:
-    # they never contain a token, an authorization code, a PKCE verifier or a
-    # client secret, and nothing a server or a callback wrote. What the server
+    # Messages are fixed text, a status code and URLs without their query
+    # and userinfo: they never contain a token, an authorization code, a PKCE
+    # verifier or a client secret, and no text a server or a callback wrote
+    # other than such a URL. A URL can be one a server supplied (in a
+    # challenge or a metadata document): its origin and path are shown, and
+    # a URL that does not parse is shown as "(invalid URL)". What the server
     # said is in +error+ and +error_description+ of {OAuthError} only.
 
     class AgentClient

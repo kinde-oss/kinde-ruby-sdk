@@ -171,7 +171,7 @@ module KindeSdk
       end
 
       def get_json(url)
-        Http.get_json(url, allow_private: @config.method(:private_resource?))
+        Http.get_json(url, allow_private: @config.method(:private_network_allowed?))
       end
 
       # The metadata URL of a challenge is used only on the origin of the

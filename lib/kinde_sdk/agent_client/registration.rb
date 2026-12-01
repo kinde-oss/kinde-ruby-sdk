@@ -109,7 +109,7 @@ module KindeSdk
         endpoint = Discovery.endpoint(metadata, "registration_endpoint", loopback: @config.loopback_resource?)
         result = Http.oauth_request(
           :post, endpoint,
-          allow_private: @config.method(:private_resource?),
+          allow_private: @config.method(:private_network_allowed?),
           headers: { "Content-Type" => "application/json", "Accept" => "application/json" },
           body: JSON.generate(request_body)
         )
