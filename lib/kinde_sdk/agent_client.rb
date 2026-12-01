@@ -64,8 +64,11 @@ module KindeSdk
     #   @return [String]
     Response = Struct.new(:status, :headers, :body, keyword_init: true)
 
-    # A token this close to its expiry is refreshed before it is sent.
+    # A token this close to its expiry is refreshed before it is sent. For a
+    # token issued for less than twice as long, it is half its lifetime.
     REFRESH_WINDOW_SECONDS = 60
+    # What a scope may consist of (RFC 6749 section 3.3).
+    SCOPE_TOKEN = /\A[\x21\x23-\x5B\x5D-\x7E]+\z/.freeze
     ABSOLUTE_URL = %r{\A[A-Za-z][A-Za-z0-9+.\-]*://}.freeze
     # A "." or ".." path segment, also when the dots or the separators around
     # it are percent-encoded ("%2e%2e%2fadmin"): a server or proxy that decodes
@@ -75,7 +78,7 @@ module KindeSdk
     # is started, and the +on_auth_required+ block called, after the lock is
     # released.
     SIGN_IN = :kinde_agent_client_sign_in
-    private_constant :ABSOLUTE_URL, :DOT_SEGMENT, :SIGN_IN
+    private_constant :ABSOLUTE_URL, :DOT_SEGMENT, :SIGN_IN, :SCOPE_TOKEN
 
     # One lock per key, for every client in this process. It serialises
     # refreshes, sign-outs and token writes per token record, and
@@ -414,7 +417,7 @@ module KindeSdk
 
     # @return [String] the resource, the account and whether a token is stored; no secret
     def inspect
-      "#<#{self.class.name} resource_url=#{@config.resource_url.inspect} account=#{@config.account.inspect} " \
+      "#<#{self.class.name} resource_url=#{Url.display(@config.resource_url).inspect} account=#{@config.account.inspect} " \
         "signed_in=#{!token_info.nil?}>"
     end
 
@@ -440,8 +443,16 @@ module KindeSdk
       issuer.is_a?(String) && !issuer.empty? ? issuer : nil
     end
 
+    # Points this resource and account at +issuer+. Tokens of the
+    # authorization server it pointed at before are deleted: {#disconnect}
+    # only reaches the tokens of the current one, so they would outlive a
+    # sign-out and be used again if the resource went back to that server.
     def remember_issuer(issuer)
-      @config.storage.write("issuers", pointer_key, issuer) unless stored_issuer == issuer
+      previous = stored_issuer
+      return if previous == issuer
+
+      @config.storage.write("issuers", pointer_key, issuer)
+      KeyedLock.synchronize(token_lock(previous)) { delete_tokens(previous) } if previous
     end
 
     def read_tokens(issuer)
@@ -476,6 +487,7 @@ module KindeSdk
       record = {
         "access_token" => tokens["access_token"],
         "expires_at" => expires_at(tokens),
+        "issued_at" => Clock.now,
         "scope" => tokens["scope"].is_a?(String) ? tokens["scope"] : requested_scopes.join(" "),
         "requested_scopes" => requested_scopes,
         "issuer" => issuer,
@@ -563,8 +575,11 @@ module KindeSdk
     # A 401: find the authorization server, send a stored token that was not
     # sent yet, refresh once, and give up with "sign in" after that.
     def recover(request, result, issuer, record, refreshed)
-      metadata = @discovery.discover(challenge(result)["resource_metadata"])
+      wanted = challenge(result)
+      resource = @discovery.protected_resource_metadata(wanted["resource_metadata"])
+      metadata = @discovery.authorization_server_metadata(@discovery.issuer_of(resource))
       discovered = metadata["issuer"]
+      scopes = sign_in_scopes(wanted, resource, record)
       if record && issuer != discovered
         # The tokens that were sent are from an authorization server the
         # resource no longer names. Newer ones are not this request's to delete.
@@ -576,7 +591,7 @@ module KindeSdk
 
       if record.nil?
         record = read_tokens(discovered)
-        require_authorization!(metadata) if record.nil?
+        require_authorization!(metadata, scopes: scopes) if record.nil?
         remember_issuer(discovered)
         result = perform(request, record)
         return [result, discovered, record] unless result.status == 401
@@ -600,7 +615,19 @@ module KindeSdk
         return [result, discovered, record] unless result.status == 401
       end
       discard_tokens(discovered, record) if record
-      require_authorization!(metadata)
+      require_authorization!(metadata, scopes: scopes)
+    end
+
+    # The scopes of a sign-in that follows a 401: the ones in use (those the
+    # refused token was asked for with, else the configured ones) and the
+    # ones the resource asks for. That is the +scope+ of the challenge, or,
+    # when it has none, the +scopes_supported+ of the resource's metadata.
+    def sign_in_scopes(wanted, resource, record)
+      current = record && record["requested_scopes"].is_a?(Array) ? record["requested_scopes"] : @config.scopes
+      asked = wanted["scope"].to_s.split
+      asked = resource["scopes_supported"] if asked.empty?
+      asked = [] unless asked.is_a?(Array)
+      (current + asked.select { |scope| scope.is_a?(String) && scope.match?(SCOPE_TOKEN) }).uniq
     end
 
     # A 403 insufficient_scope: sign in again with the wanted scopes added,
@@ -626,7 +653,18 @@ module KindeSdk
     end
 
     def expiring?(record)
-      record["expires_at"].is_a?(Numeric) && record["expires_at"] - Clock.now <= REFRESH_WINDOW_SECONDS
+      record["expires_at"].is_a?(Numeric) && record["expires_at"] - Clock.now <= refresh_window(record)
+    end
+
+    # {REFRESH_WINDOW_SECONDS}, or half the lifetime the token was issued
+    # with when that is less: a token issued for a minute or less would
+    # otherwise be due from the moment it is stored, and every call would
+    # refresh it.
+    def refresh_window(record)
+      issued_at = record["issued_at"]
+      return REFRESH_WINDOW_SECONDS unless issued_at.is_a?(Numeric)
+
+      [REFRESH_WINDOW_SECONDS, (record["expires_at"] - issued_at) / 2].min.clamp(0, REFRESH_WINDOW_SECONDS)
     end
 
     def expired?(record)
@@ -663,7 +701,12 @@ module KindeSdk
         return KeyedLock.synchronize(token_lock(issuer)) do
           current = read_tokens(issuer)
           throw SIGN_IN, {} if current.nil?
-          next current if proactive ? !expiring?(current) : current["access_token"] != used["access_token"]
+          # Someone else's refresh, or a sign-in, replaced the tokens while
+          # this caller waited: those are used. Before a request that also
+          # holds for tokens that are close to their expiry but still good,
+          # or every caller that waited would refresh again in its turn.
+          replaced = current["access_token"] != used["access_token"]
+          next current if proactive ? !expiring?(current) || (replaced && !expired?(current)) : replaced
 
           unless present?(current["refresh_token"])
             # Other tokens than the ones the caller saw, which cannot be
@@ -694,7 +737,8 @@ module KindeSdk
         # The access token is refused, but the refresh token was replaced.
         write_tokens(issuer, current.merge("refresh_token" => replacement))
       end
-      record = current.merge("access_token" => tokens["access_token"], "expires_at" => expires_at(tokens))
+      record = current.merge("access_token" => tokens["access_token"], "expires_at" => expires_at(tokens),
+                             "issued_at" => Clock.now)
       record["scope"] = tokens["scope"] if tokens["scope"].is_a?(String)
       record["refresh_token"] = tokens["refresh_token"] if present?(tokens["refresh_token"])
       write_tokens(issuer, record)

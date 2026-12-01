@@ -92,18 +92,35 @@ module KindeSdk
         @loopback_resource
       end
 
-      # @return [String] the settings without the client secret
+      # Whether +resource_url+ is on a loopback or private network address,
+      # by its name or by what the name resolves to. Only then may the
+      # resource and its authorization server send the agent to such an
+      # address: a resource on the public internet may not.
+      #
+      # @return [Boolean]
+      # @example
+      #   agent.config.private_resource? # => false for "https://api.example.com/mcp"
+      def private_resource?
+        loopback_resource? || Network.private_host?(Url.parse(resource_url).hostname.to_s)
+      end
+
+      # @return [String] the settings without the client secret; URLs
+      #   without their query and userinfo, which can hold credentials
       def inspect
         secret = client_secret ? "[FILTERED]" : "nil"
-        "#<#{self.class.name} resource_url=#{resource_url.inspect} redirect_uri=#{redirect_uri.inspect} " \
-          "client_metadata_url=#{client_metadata_url.inspect} client_id=#{client_id.inspect} client_secret=#{secret} " \
-          "issuer=#{issuer.inspect} " \
+        "#<#{self.class.name} resource_url=#{shown(resource_url)} redirect_uri=#{shown(redirect_uri)} " \
+          "client_metadata_url=#{shown(client_metadata_url)} client_id=#{client_id.inspect} client_secret=#{secret} " \
+          "issuer=#{shown(issuer)} " \
           "client_name=#{client_name.inspect} scopes=#{scopes.inspect} storage=#{storage.class.name} " \
           "account=#{account.inspect}>"
       end
       alias to_s inspect
 
       private
+
+      def shown(url)
+        url.nil? ? "nil" : Url.display(url).inspect
+      end
 
       def url!(name, value)
         raise ArgumentError, "#{name} is required" unless value.is_a?(String) && !value.strip.empty?

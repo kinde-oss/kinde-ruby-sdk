@@ -61,9 +61,10 @@ module KindeSdk
     end
 
     # Errors raised by the agent-client helpers (see lib/kinde_sdk/agent_client.rb).
-    # Messages are fixed text plus what the server said (+error+,
-    # +error_description+) and URLs without their query: they never contain a
-    # token, an authorization code, a PKCE verifier or a client secret.
+    # Messages are fixed text, a status code and URLs without their query:
+    # they never contain a token, an authorization code, a PKCE verifier or a
+    # client secret, and nothing a server or a callback wrote. What the server
+    # said is in +error+ and +error_description+ of {OAuthError} only.
 
     class AgentClient
         # Base class of every error the agent client raises itself.
@@ -102,9 +103,14 @@ module KindeSdk
         # The authorization server answered with an OAuth error, at the
         # callback, the token endpoint or the registration endpoint.
         class OAuthError < Error
-            # @return [String, nil] the OAuth +error+ code, for example "invalid_grant"
+            # The end of a message that leaves out what the server said.
+            DETAILS = "what the server said is in #error and #error_description"
+
+            # @return [String, nil] the OAuth +error+ code, for example
+            #   "invalid_grant". Written by the server (or, at the callback, by
+            #   whoever made the request): do not log it as it is.
             attr_reader :error
-            # @return [String, nil] the server's +error_description+
+            # @return [String, nil] the server's +error_description+; the same caution applies
             attr_reader :error_description
             # @return [Integer, nil] the HTTP status, when the error came from an HTTP answer
             attr_reader :status

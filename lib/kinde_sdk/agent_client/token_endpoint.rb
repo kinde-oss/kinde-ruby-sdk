@@ -87,14 +87,17 @@ module KindeSdk
 
         error = string(document["error"])
         description = string(document["error_description"])
-        raise OAuthError.new(["The token request failed with status #{result.status}", error, description].compact.join(": "),
+        # What the server said is not put in the message: it could repeat
+        # a credential of the request, or hold line breaks that forge log lines.
+        raise OAuthError.new("The token request failed with status #{result.status}; #{OAuthError::DETAILS}",
                              error: error, error_description: description, status: result.status)
       end
 
       def post(url, identity, form)
         Discovery.secure!(url, "authorization server endpoint", loopback: @config.loopback_resource?)
         headers = { "Content-Type" => "application/x-www-form-urlencoded", "Accept" => "application/json" }
-        Http.request(:post, url, headers: headers, body: URI.encode_www_form(authenticate(identity, form, headers)))
+        Http.oauth_request(:post, url, allow_private: @config.method(:private_resource?), headers: headers,
+                                       body: URI.encode_www_form(authenticate(identity, form, headers)))
       end
 
       # One client authentication method per request (RFC 6749 section 2.3).

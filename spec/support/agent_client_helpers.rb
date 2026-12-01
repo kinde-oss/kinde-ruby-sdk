@@ -171,6 +171,19 @@ module AgentClientHelpers
     store.read("registrations", [issuer, redirect_uri])
   end
 
+  # A public address, from the range reserved for documentation.
+  PUBLIC_ADDRESS = "203.0.113.10".freeze
+
+  # No spec looks a name up for real: every host is on a public address,
+  # the loopback names on their own, and +hosts+ wherever a spec puts them.
+  def stub_dns(hosts = {})
+    loopback = { "localhost" => ["127.0.0.1"], "127.0.0.1" => ["127.0.0.1"], "::1" => ["::1"] }
+    allow(KindeSdk::AgentClient::Network).to receive(:addresses) do |host|
+      found = hosts.merge(loopback)[host] || [PUBLIC_ADDRESS]
+      found == :unknown ? raise(SocketError, "getaddrinfo: unknown host") : Array(found)
+    end
+  end
+
   # Moves the client's clock; the stores and the metadata cache read the same one.
   def freeze_clock(clock)
     allow(KindeSdk::AgentClient::Clock).to receive(:now) { clock.now.to_i }

@@ -225,6 +225,7 @@ module AgentClientHelpers # so the constants of the helpers are in scope below
 
     before do
       freeze_clock(clock)
+      stub_dns
       KindeSdk::AgentClient::Discovery.reset_cache!
     end
 

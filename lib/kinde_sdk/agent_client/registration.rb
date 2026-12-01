@@ -107,8 +107,9 @@ module KindeSdk
       def register(metadata)
         issuer = metadata["issuer"]
         endpoint = Discovery.endpoint(metadata, "registration_endpoint", loopback: @config.loopback_resource?)
-        result = Http.request(
+        result = Http.oauth_request(
           :post, endpoint,
+          allow_private: @config.method(:private_resource?),
           headers: { "Content-Type" => "application/json", "Accept" => "application/json" },
           body: JSON.generate(request_body)
         )
@@ -275,25 +276,28 @@ module KindeSdk
       def refuse!(status, document, issuer)
         error = string(document["error"])
         description = string(document["error_description"])
+        # What the server said is in neither the log line nor the message.
         log_warning(
-          "Client registration for redirect URI #{Url.display(@config.redirect_uri)} was refused with status #{status}" \
-          "#{": #{[error, description].compact.join(' - ')}" if error || description}"
+          "Client registration for redirect URI #{Url.display(@config.redirect_uri)} was refused with status #{status}"
         )
         clear_issuer(issuer) if status == 404
 
-        raise RegistrationError.new(refusal_message(status, error, description),
+        raise RegistrationError.new(refusal_message(status, error),
                                     error: error, error_description: description, status: status)
       end
 
-      def refusal_message(status, error, description)
+      def refusal_message(status, error)
         return "Too many registrations; try again later" if status == 429
-        return description if error == "invalid_redirect_uri" && description
+        if error == "invalid_redirect_uri"
+          return "The authorization server refused the redirect URI #{Url.display(@config.redirect_uri)}; " \
+                 "#{OAuthError::DETAILS}"
+        end
         if status == 404
           return "The authorization server no longer has this application (registration answered 404); " \
                  "what was stored for it has been cleared"
         end
 
-        ["Client registration failed with status #{status}", error, description].compact.join(": ")
+        "Client registration failed with status #{status}; #{OAuthError::DETAILS}"
       end
 
       # The application is gone: drop everything this client can address for the issuer.
