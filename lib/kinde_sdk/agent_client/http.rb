@@ -33,19 +33,21 @@ module KindeSdk
         # @param address [String] an IP address
         # @return [Boolean] true also for anything that is not an IP address
         def private?(address)
-          ip = IPAddr.new(address.to_s.sub(/%.*\z/, ""))
+          # Without the zone of a link-local address ("fe80::1%en0").
+          ip = IPAddr.new(address.to_s.partition("%").first)
           ip = ip.native if ip.ipv4_mapped?
           PRIVATE_RANGES.any? { |range| range.include?(ip) }
         rescue IPAddr::Error
           true
         end
 
-        # @param host [String]
-        # @return [Boolean] whether any address of the host is private; false
-        #   when it does not resolve
-        def private_host?(host)
-          addresses(host).any? { |address| private?(address) }
-        rescue SocketError
+        # @param host [String] a host as it is written in a URL, without brackets
+        # @return [Boolean] whether it is a private IP address written out;
+        #   false for a name, whatever it resolves to
+        def private_literal?(host)
+          IPAddr.new(host.to_s)
+          private?(host)
+        rescue IPAddr::Error
           false
         end
       end
@@ -82,6 +84,9 @@ module KindeSdk
           http = super
           address = (options[:connection_adapter_options] || {})[:address]
           http.ipaddr = address if address
+          # Net::HTTP sends a GET again when the connection drops, and the
+          # second answer would be read after what came of the first.
+          http.max_retries = 0
           http
         end
       end
@@ -100,7 +105,7 @@ module KindeSdk
         # @param body [String, nil]
         # @param allow_private [#call] answers whether a private address may
         #   be called; asked only when the host resolves to one. Pass
-        #   +config.method(:private_resource?)+.
+        #   +config.method(:private_network_allowed?)+.
         # @return [Result]
         # @raise [DiscoveryError] when the address is refused
         # @raise [UnavailableError] on a timeout, a network error or an answer that is too long
@@ -173,7 +178,8 @@ module KindeSdk
 
           if addresses.any? { |address| Network.private?(address) } && !allow_private.call
             raise DiscoveryError,
-                  "#{Url.display(url)} is refused: it is on a private or loopback address, and resource_url is not"
+                  "#{Url.display(url)} is refused: it is on a private or loopback address. That is allowed only when " \
+                  "resource_url is written with a loopback host or a private IP address, or allow_private_network is set"
           end
           addresses.find { |address| !address.include?(":") } || addresses.first
         end

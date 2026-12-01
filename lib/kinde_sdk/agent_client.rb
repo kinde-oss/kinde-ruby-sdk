@@ -192,6 +192,12 @@ module KindeSdk
     #   registrations are kept; defaults to a new {MemoryStore}
     # @param account [String] which user the tokens belong to, when one store
     #   holds several users
+    # @param allow_private_network [Boolean] set it when the resource and its
+    #   authorization server are inside your own network and +resource_url+
+    #   names the resource by a host name. Without it, an authorization
+    #   server or endpoint whose host resolves to a loopback or private
+    #   address is refused, unless +resource_url+ is itself written with a
+    #   loopback host or a private IP address.
     # @raise [ArgumentError] for a missing or invalid value, or a
     #   +client_secret+ without +issuer+
     # @example
@@ -210,11 +216,11 @@ module KindeSdk
     #   )
     def initialize(resource_url:, redirect_uri:, client_metadata_url: nil, client_id: nil,
                    client_secret: nil, issuer: nil, client_name: Config::DEFAULT_CLIENT_NAME, scopes: Config::DEFAULT_SCOPES,
-                   storage: nil, account: Config::DEFAULT_ACCOUNT)
+                   storage: nil, account: Config::DEFAULT_ACCOUNT, allow_private_network: false)
       @config = Config.new(
         resource_url: resource_url, redirect_uri: redirect_uri, client_metadata_url: client_metadata_url,
         client_id: client_id, client_secret: client_secret, issuer: issuer, client_name: client_name, scopes: scopes,
-        storage: storage, account: account
+        storage: storage, account: account, allow_private_network: allow_private_network
       )
       @discovery = Discovery.new(@config)
       @registration = Registration.new(@config)
@@ -452,7 +458,13 @@ module KindeSdk
       return if previous == issuer
 
       @config.storage.write("issuers", pointer_key, issuer)
-      KeyedLock.synchronize(token_lock(previous)) { delete_tokens(previous) } if previous
+      return unless previous
+
+      KeyedLock.synchronize(token_lock(previous)) do
+        # Not when another sign-in moved the pointer on in the meantime: it
+        # may have gone back to +previous+ and just stored tokens there.
+        delete_tokens(previous) if stored_issuer == issuer
+      end
     end
 
     def read_tokens(issuer)
@@ -601,7 +613,7 @@ module KindeSdk
       # then their refresh when none was sent yet.
       2.times do
         if !refreshed && present?(record["refresh_token"])
-          record = refresh!(discovered, metadata, record, proactive: false)
+          record = refresh!(discovered, metadata, record, proactive: false, scopes: scopes)
           refreshed = true
           result = perform(request, record)
           return [result, discovered, record] unless result.status == 401
@@ -696,7 +708,10 @@ module KindeSdk
     # When the user has to sign in instead, that is started after the lock
     # is released: the +on_auth_required+ block may call {#disconnect}, which
     # takes the same lock.
-    def refresh!(issuer, metadata, used, proactive:)
+    #
+    # +scopes+ are the ones of a sign-in that has to follow, when the caller
+    # knows more than the stored tokens do (a 401 that asked for a scope).
+    def refresh!(issuer, metadata, used, proactive:, scopes: nil)
       sign_in = catch(SIGN_IN) do
         return KeyedLock.synchronize(token_lock(issuer)) do
           current = read_tokens(issuer)
@@ -720,6 +735,7 @@ module KindeSdk
           refresh_now(issuer, metadata, current)
         end
       end
+      sign_in = sign_in.merge(scopes: scopes) if scopes
       require_authorization!(metadata, **sign_in)
     end
 

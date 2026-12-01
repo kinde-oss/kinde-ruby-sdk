@@ -96,7 +96,7 @@ module KindeSdk
       def post(url, identity, form)
         Discovery.secure!(url, "authorization server endpoint", loopback: @config.loopback_resource?)
         headers = { "Content-Type" => "application/x-www-form-urlencoded", "Accept" => "application/json" }
-        Http.oauth_request(:post, url, allow_private: @config.method(:private_resource?), headers: headers,
+        Http.oauth_request(:post, url, allow_private: @config.method(:private_network_allowed?), headers: headers,
                                        body: URI.encode_www_form(authenticate(identity, form, headers)))
       end
 
