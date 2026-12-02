@@ -134,13 +134,15 @@ module KindeSdk
         # @param url [String]
         # @param headers [Hash{String=>String}]
         # @param body [String, nil]
-        # @param timeout [Numeric] seconds
+        # @param timeout [Numeric] seconds for the whole call, from connecting
+        #   to the last byte read; HTTParty alone would allow that long for
+        #   each read, so an answer that trickles in would never end
         # @return [Result]
         # @raise [UnavailableError] on a timeout or network error
         def request(method, url, headers: {}, body: nil, timeout: TIMEOUT_SECONDS)
           options = { headers: headers, timeout: timeout, follow_redirects: false, format: :plain }
           options[:body] = body unless body.nil?
-          response = HTTParty.public_send(method, url, **options)
+          response = Timeout.timeout(timeout) { HTTParty.public_send(method, url, **options) }
           Result.new(status: response.code, headers: header_lists(response), body: response.body.to_s)
         rescue *KindeSdk::AgentAuth::Http::NETWORK_ERRORS
           raise UnavailableError, "#{Url.display(url)} could not be reached"
