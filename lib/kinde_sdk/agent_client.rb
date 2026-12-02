@@ -251,13 +251,7 @@ module KindeSdk
       issuer = stored_issuer
       record = issuer && read_tokens(issuer)
       metadata = nil
-      if record.nil?
-        metadata = @discovery.discover
-        issuer = metadata["issuer"]
-        record = read_tokens(issuer)
-        require_authorization!(metadata) if record.nil?
-        remember_issuer(issuer)
-      end
+      issuer, record, metadata = discovered_tokens(issuer) if record.nil?
       token_info_of(usable_tokens(issuer, record, metadata))
     end
 
@@ -470,8 +464,42 @@ module KindeSdk
     # authorization server it pointed at before are deleted: {#disconnect}
     # only reaches the tokens of the current one, so they would outlive a
     # sign-out and be used again if the resource went back to that server.
-    def remember_issuer(issuer)
-      KeyedLock.synchronize(pointer_lock) { point_at(issuer) }
+    #
+    # Nothing is changed when the pointer is no longer what the caller read
+    # before it looked for tokens: a sign-in finished in the meantime, and
+    # what it stored is newer than what the caller found.
+    #
+    # @param seen [String, nil] the pointer the caller read
+    # @return [Boolean] whether the pointer now names +issuer+
+    def remember_issuer(issuer, seen:)
+      KeyedLock.synchronize(pointer_lock) do
+        current = stored_issuer
+        next true if current == issuer
+        next false unless current == seen
+
+        point_at(issuer)
+        true
+      end
+    end
+
+    # For {#connect}, when the pointer leads to no tokens: the tokens stored
+    # for the authorization server the resource names now, or those of a
+    # sign-in that finished while that server was looked up.
+    #
+    # @param seen [String, nil] the pointer {#connect} read
+    # @return [Array(String, Hash, Hash)] the issuer, its tokens and, when it
+    #   is the discovered one, its metadata (else nil)
+    def discovered_tokens(seen)
+      metadata = @discovery.discover
+      issuer = metadata["issuer"]
+      record = read_tokens(issuer)
+      require_authorization!(metadata) if record.nil?
+      return [issuer, record, metadata] if remember_issuer(issuer, seen: seen)
+
+      issuer = stored_issuer
+      record = issuer && read_tokens(issuer)
+      require_authorization!(metadata) if record.nil?
+      [issuer, record, nil]
     end
 
     # The caller holds the pointer lock.
@@ -627,7 +655,7 @@ module KindeSdk
       if record.nil?
         record = read_tokens(discovered)
         require_authorization!(metadata, scopes: scopes) if record.nil?
-        remember_issuer(discovered)
+        remember_issuer(discovered, seen: issuer)
         result = perform(request, record)
         return [result, discovered, record] unless result.status == 401
       end
