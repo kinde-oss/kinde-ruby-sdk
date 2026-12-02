@@ -5,7 +5,7 @@ require_relative 'support/agent_client_helpers'
 # token storage, calling the resource, refresh and disconnect, against a fake
 # resource server and a fake authorization server made of WebMock stubs.
 # Case ids (C1-C85) are the ones in the approved plan; there is no C83.
-# C86-C121 came out of review.
+# C86-C122 came out of review.
 module AgentClientHelpers # so the constants of the helpers are in scope below
   RSpec.describe KindeSdk::AgentClient do
     include AgentClientHelpers
@@ -2294,6 +2294,42 @@ module AgentClientHelpers # so the constants of the helpers are in scope below
 
         expect(racing.read("issuers", pointer)).to eq(ISSUER)
         expect(stored_tokens(racing)).to eq(newer)
+      end
+
+      it "C122: connect does not undo a sign-in that finished while it looked up the authorization server", :aggregate_failures do
+        moved = "https://auth.example.org"
+        pointer = [RESOURCE, "default"]
+        # A store in which a sign-in at another server finishes just as connect reads the tokens it found.
+        racing = Class.new(KindeSdk::AgentClient::MemoryStore) do
+          attr_accessor :meanwhile
+
+          def read(namespace, key)
+            found = super
+            if namespace == "tokens" && meanwhile
+              action = meanwhile
+              self.meanwhile = nil
+              action.call
+            end
+            found
+          end
+        end.new
+        agent = cimd_client(storage: racing)
+        sign_in(agent)
+        older = stored_tokens(racing)
+        newer = older.merge("access_token" => NEW_ACCESS, "client_id" => "other-client")
+        # The pointer is gone while the tokens are still there.
+        racing.delete("issuers", pointer)
+        racing.meanwhile = lambda do
+          racing.write("tokens", [moved, RESOURCE, "default"], newer)
+          racing.write("issuers", pointer, moved)
+        end
+
+        info = agent.connect
+
+        expect(info.client_id).to eq("other-client")
+        expect(racing.read("issuers", pointer)).to eq(moved)
+        expect(racing.read("tokens", [moved, RESOURCE, "default"])).to eq(newer)
+        expect(stored_tokens(racing)).to eq(older)
       end
 
       it "C120: two sign-ins that finish together at different authorization servers leave usable tokens", :aggregate_failures do
