@@ -275,7 +275,7 @@ module KindeSdk
     # @param method [Symbol, String] :get, :post, :put, :patch, :delete, :head or :options
     # @param headers [Hash{String=>String}] request headers; an +Authorization+ header is replaced
     # @param body [String, nil] the request body
-    # @param timeout [Numeric] seconds
+    # @param timeout [Numeric] seconds the call to the resource may take in all
     # @return [Response] whatever the resource answered, including a +403+ or a redirect
     # @raise [ArgumentError] for a URL outside the resource, an unknown method
     #   or a body that is not a String; nothing is sent

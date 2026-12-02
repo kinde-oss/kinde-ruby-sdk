@@ -5,7 +5,7 @@ require_relative 'support/agent_client_helpers'
 # token storage, calling the resource, refresh and disconnect, against a fake
 # resource server and a fake authorization server made of WebMock stubs.
 # Case ids (C1-C85) are the ones in the approved plan; there is no C83.
-# C86-C120 came out of review.
+# C86-C121 came out of review.
 module AgentClientHelpers # so the constants of the helpers are in scope below
   RSpec.describe KindeSdk::AgentClient do
     include AgentClientHelpers
@@ -1748,6 +1748,16 @@ module AgentClientHelpers # so the constants of the helpers are in scope below
         expect(response.status).to eq(302)
         expect(response.headers["location"]).to eq("https://evil.example/steal")
         expect(requests.map { |request| request.uri.host }).not_to include("evil.example")
+      end
+
+      it "C121: the timeout of a fetch is for the whole call, not for each read" do
+        sign_in(client)
+        stub_request(:get, RESOURCE).to_return do
+          sleep 0.5
+          { status: 200, body: "late" }
+        end
+
+        expect { client.fetch(timeout: 0.1) }.to raise_error(unavailable_error, /could not be reached/)
       end
 
       it "C52: reports a resource that cannot be reached as unavailable", :aggregate_failures do
