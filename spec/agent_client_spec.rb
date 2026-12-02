@@ -5,7 +5,7 @@ require_relative 'support/agent_client_helpers'
 # token storage, calling the resource, refresh and disconnect, against a fake
 # resource server and a fake authorization server made of WebMock stubs.
 # Case ids (C1-C85) are the ones in the approved plan; there is no C83.
-# C86-C119 came out of review.
+# C86-C120 came out of review.
 module AgentClientHelpers # so the constants of the helpers are in scope below
   RSpec.describe KindeSdk::AgentClient do
     include AgentClientHelpers
@@ -2284,6 +2284,55 @@ module AgentClientHelpers # so the constants of the helpers are in scope below
 
         expect(racing.read("issuers", pointer)).to eq(ISSUER)
         expect(stored_tokens(racing)).to eq(newer)
+      end
+
+      it "C120: two sign-ins that finish together at different authorization servers leave usable tokens", :aggregate_failures do
+        moved = "https://auth.example.org"
+        # A store in which the other callback runs between the two steps of
+        # the first: after it stored its tokens, before it looks at the pointer.
+        racing = Class.new(KindeSdk::AgentClient::MemoryStore) do
+          attr_accessor :meanwhile
+
+          def write(namespace, key, value)
+            @armed = true if namespace == "tokens" && meanwhile
+            super
+          end
+
+          def read(namespace, key)
+            if namespace == "issuers" && @armed
+              @armed = false
+              action = meanwhile
+              self.meanwhile = nil
+              action.call
+            end
+            super
+          end
+        end.new
+        agent = cimd_client(storage: racing)
+        sign_in(agent)
+        first = query_of(agent.authorization_url)["state"]
+        stub_prm({ "resource" => RESOURCE, "authorization_servers" => [moved] })
+        stub_metadata(
+          server_metadata("issuer" => moved, "authorization_endpoint" => "#{moved}/authorize", "token_endpoint" => "#{moved}/token"),
+          url: "#{moved}/.well-known/oauth-authorization-server"
+        )
+        stub_token(url: "#{moved}/token")
+        second = query_of(agent.authorization_url)["state"]
+        other = nil
+        racing.meanwhile = lambda do
+          other = Thread.new { agent.handle_callback("code" => CODE, "state" => second) }
+          # It finishes here when nothing makes it wait for the first callback.
+          other.join(0.3)
+        end
+
+        agent.handle_callback("code" => CODE, "state" => first)
+        other.join
+
+        issuer = racing.read("issuers", [RESOURCE, "default"])
+        expect(issuer).to eq(moved)
+        expect(racing.read("tokens", [issuer, RESOURCE, "default"])).to include("access_token" => ACCESS)
+        expect(racing.read("tokens", [ISSUER, RESOURCE, "default"])).to be_nil
+        expect(agent.token_info).not_to be_nil
       end
 
       describe "the scopes of a sign-in that follows a 401" do

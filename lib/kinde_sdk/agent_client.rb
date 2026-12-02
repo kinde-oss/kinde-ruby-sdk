@@ -358,10 +358,7 @@ module KindeSdk
       end
 
       record = token_record(tokens, issuer, identity["client_id"], attempt["scopes"])
-      # Under the token lock, so a request that is just giving up on the old
-      # tokens (see #discard_tokens) cannot delete these.
-      KeyedLock.synchronize(token_lock(issuer)) { write_tokens(issuer, record) }
-      remember_issuer(issuer)
+      store_sign_in(issuer, record)
       token_info_of(record)
     end
 
@@ -449,11 +446,36 @@ module KindeSdk
       issuer.is_a?(String) && !issuer.empty? ? issuer : nil
     end
 
+    # The key of the in-process lock on the issuer pointer. It is taken
+    # before a token lock, never while one is held.
+    def pointer_lock
+      ["issuers", Storage.lock_scope(@config.storage), *pointer_key]
+    end
+
+    # Stores the tokens of a finished sign-in and points at their issuer, as
+    # one step: of two sign-ins that finish together at different
+    # authorization servers, the second runs after the first is complete, so
+    # neither deletes what the other just stored and the pointer ends at an
+    # issuer that has tokens.
+    def store_sign_in(issuer, record)
+      KeyedLock.synchronize(pointer_lock) do
+        # Under the token lock, so a request that is just giving up on the
+        # old tokens (see #discard_tokens) cannot delete these.
+        KeyedLock.synchronize(token_lock(issuer)) { write_tokens(issuer, record) }
+        point_at(issuer)
+      end
+    end
+
     # Points this resource and account at +issuer+. Tokens of the
     # authorization server it pointed at before are deleted: {#disconnect}
     # only reaches the tokens of the current one, so they would outlive a
     # sign-out and be used again if the resource went back to that server.
     def remember_issuer(issuer)
+      KeyedLock.synchronize(pointer_lock) { point_at(issuer) }
+    end
+
+    # The caller holds the pointer lock.
+    def point_at(issuer)
       previous = stored_issuer
       return if previous == issuer
 
@@ -461,8 +483,9 @@ module KindeSdk
       return unless previous
 
       KeyedLock.synchronize(token_lock(previous)) do
-        # Not when another sign-in moved the pointer on in the meantime: it
-        # may have gone back to +previous+ and just stored tokens there.
+        # Not when the pointer was moved on in the meantime (by another
+        # process that shares the store): it may have gone back to
+        # +previous+, with tokens just stored there.
         delete_tokens(previous) if stored_issuer == issuer
       end
     end
