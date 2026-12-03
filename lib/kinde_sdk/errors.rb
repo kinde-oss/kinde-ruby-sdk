@@ -68,6 +68,10 @@ module KindeSdk
     # challenge or a metadata document): its origin and path are shown, and
     # a URL that does not parse is shown as "(invalid URL)". What the server
     # said is in +error+ and +error_description+ of {OAuthError} only.
+    # All of this is about +message+. An error raised for a network failure
+    # keeps the original error as its +cause+, and a report that prints
+    # causes (+full_message+, an error tracker) shows that text too, which
+    # can hold part of a malformed answer.
 
     class AgentClient
         # Base class of every error the agent client raises itself.

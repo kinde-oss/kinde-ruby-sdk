@@ -5,7 +5,7 @@ require_relative 'support/agent_client_helpers'
 # token storage, calling the resource, refresh and disconnect, against a fake
 # resource server and a fake authorization server made of WebMock stubs.
 # Case ids (C1-C85) are the ones in the approved plan; there is no C83.
-# C86-C122 came out of review.
+# C86-C123 came out of review.
 module AgentClientHelpers # so the constants of the helpers are in scope below
   RSpec.describe KindeSdk::AgentClient do
     include AgentClientHelpers
@@ -92,7 +92,7 @@ module AgentClientHelpers # so the constants of the helpers are in scope below
     # For an ensure: lets every stub that waits on +release+ go on, and
     # ends the workers, so a failed example leaves no thread behind.
     def stop_workers(release, *workers)
-      release.close
+      release&.close
       workers.compact.each do |worker|
         worker.kill unless worker.join(2)
       rescue StandardError
@@ -1748,6 +1748,17 @@ module AgentClientHelpers # so the constants of the helpers are in scope below
         expect(response.status).to eq(302)
         expect(response.headers["location"]).to eq("https://evil.example/steal")
         expect(requests.map { |request| request.uri.host }).not_to include("evil.example")
+      end
+
+      it "C123: refuses a fetch timeout that is not a positive number, and sends nothing", :aggregate_failures do
+        sign_in(client)
+        before = resource_requests.size
+
+        [0, -1, nil, "30", Float::INFINITY, Float::NAN].each do |timeout|
+          expect { client.fetch(timeout: timeout) }.to raise_error(ArgumentError, /timeout must be a positive number/), timeout.inspect
+        end
+        expect(client.fetch(timeout: 0.5).status).to eq(200)
+        expect(resource_requests.size).to eq(before + 1)
       end
 
       it "C121: the timeout of a fetch is for the whole call, not for each read" do
