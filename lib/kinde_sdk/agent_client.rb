@@ -269,10 +269,11 @@ module KindeSdk
     # @param method [Symbol, String] :get, :post, :put, :patch, :delete, :head or :options
     # @param headers [Hash{String=>String}] request headers; an +Authorization+ header is replaced
     # @param body [String, nil] the request body
-    # @param timeout [Numeric] seconds the call to the resource may take in all
+    # @param timeout [Numeric] seconds the call to the resource may take in all; more than zero
     # @return [Response] whatever the resource answered, including a +403+ or a redirect
-    # @raise [ArgumentError] for a URL outside the resource, an unknown method
-    #   or a body that is not a String; nothing is sent
+    # @raise [ArgumentError] for a URL outside the resource, an unknown method,
+    #   a body that is not a String or a timeout that is not a positive number;
+    #   nothing is sent
     # @raise [AuthorizationRequiredError] when the user has to sign in (again),
     #   or the resource asks for more scope
     # @raise [DiscoveryError, RegistrationError, OAuthError, UnavailableError]
@@ -281,7 +282,8 @@ module KindeSdk
     #                                        body: JSON.generate(title: "Notes"))
     #   response.status # => 200
     def fetch(path = nil, method: :get, headers: {}, body: nil, timeout: 30)
-      request = { verb: verb!(method), url: target_url(path), headers: clean_headers(headers), body: body!(body), timeout: timeout }
+      request = { verb: verb!(method), url: target_url(path), headers: clean_headers(headers), body: body!(body),
+                  timeout: timeout!(timeout) }
       issuer = stored_issuer
       record = issuer && read_tokens(issuer)
       refreshed = false
@@ -581,6 +583,13 @@ module KindeSdk
       raise ArgumentError, "method must be one of #{Http::METHODS.join(', ')}" unless Http::METHODS.include?(verb)
 
       verb
+    end
+
+    # Zero would mean no limit at all to Timeout.
+    def timeout!(timeout)
+      return timeout if timeout.is_a?(Numeric) && timeout.to_f.finite? && timeout.positive?
+
+      raise ArgumentError, "timeout must be a positive number of seconds"
     end
 
     def body!(body)

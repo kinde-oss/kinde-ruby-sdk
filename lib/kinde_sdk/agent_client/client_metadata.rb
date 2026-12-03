@@ -37,6 +37,8 @@ module KindeSdk
           host = Url.parse(client_id).host.downcase
           redirect_uris.each { |redirect_uri| check_redirect_uri(redirect_uri, host) }
 
+          { "client_uri" => client_uri, "logo_uri" => logo_uri }.each { |name, value| check_page_uri(name, value) }
+
           document = { "client_id" => client_id, "client_name" => client_name }
           document["client_uri"] = client_uri unless client_uri.nil?
           document["logo_uri"] = logo_uri unless logo_uri.nil?
@@ -49,6 +51,14 @@ module KindeSdk
         end
 
         private
+
+        # Optional; when given, an absolute http(s) URL ("/logo.png" is not one).
+        def check_page_uri(name, value)
+          return if value.nil?
+          return if value.is_a?(String) && %w[http https].include?(Url.parse(value)&.scheme&.downcase)
+
+          raise ArgumentError, "#{name} #{value.inspect} must be an absolute http or https URL"
+        end
 
         def check_redirect_uri(redirect_uri, client_id_host)
           uri = Url.parse(redirect_uri)
