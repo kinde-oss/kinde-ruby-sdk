@@ -85,7 +85,12 @@ module KindeSdk
 
         # Kinde has just confirmed the token, so its payload can be read
         # without a signature check. permissions, roles and org_code are only there.
-        AuthContext.from_claims(token, decode_payload(token).merge(data))
+        claims = decode_payload(token)
+        # The scopes Kinde reports for this resource (RFC 7662 +scope+) count,
+        # not the ones the token lists for itself in +scp+: the answer may be
+        # narrower, and AuthContext reads +scp+ first.
+        claims = claims.reject { |name, _| name == "scp" } if data["scope"].is_a?(String)
+        AuthContext.from_claims(token, claims.merge(data))
       end
 
       def report_rejected_credentials
@@ -130,7 +135,8 @@ module KindeSdk
       end
 
       # Runs on every fetched JWKS; the cache keeps what it returns, and that
-      # is the document {#load_jwks} hands to the jwt gem.
+      # is what {#load_jwks} hands to the jwt gem: the imported keys, not the
+      # document, so a verification does not import every key again.
       #
       # Entries of a key type the gem cannot import are left out first. jwt
       # 3.3 skips them by itself, but jwt 3.0 to 3.2 raise on the first one,
@@ -146,11 +152,13 @@ module KindeSdk
 
         supported = supported_key_types
         entries = document["keys"].reject { |entry| unsupported_key_type?(entry, supported) }
-        usable = document.merge("keys" => entries.freeze).freeze
-        keys = JWT::JWK::Set.new(usable)
+        keys = JWT::JWK::Set.new(document.merge("keys" => entries))
         raise UnavailableError, UNUSABLE_JWKS unless keys.any? { |key| key[:kty] == "RSA" }
 
-        usable
+        # Each key builds its OpenSSL key here, once, before it is shared
+        # between threads. The gem copies the list and does not change it.
+        keys.each(&:verify_key)
+        keys.freeze
       rescue JWT::DecodeError, ArgumentError
         raise UnavailableError, UNUSABLE_JWKS
       end

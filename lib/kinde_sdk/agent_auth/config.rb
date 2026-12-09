@@ -165,6 +165,11 @@ module KindeSdk
         unless %w[http https].include?(uri.scheme.to_s.downcase)
           raise ArgumentError, "resource_url must be an absolute http(s) URL"
         end
+        # The value is published as it is, in the metadata document and in
+        # every challenge. The messages do not repeat it: it may hold a password.
+        raise ArgumentError, "resource_url must not contain userinfo" if uri.userinfo
+        # RFC 9728: a resource identifier has no fragment.
+        raise ArgumentError, "resource_url must not contain a fragment" if uri.fragment
 
         path = uri.path.to_s
         @resource_path = (path.empty? ? "/" : path).freeze

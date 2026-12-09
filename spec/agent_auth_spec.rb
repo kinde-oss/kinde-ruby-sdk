@@ -5,7 +5,7 @@ require_relative 'support/agent_auth_helpers'
 # Core of the resource-server helpers for "AI agents and MCP" applications.
 # Case ids C1-C60 are the ones in the approved plan; C61-C65 were added in
 # fix round 1, C66 and C67 in fix round 2, C68 in fix round 3, C69-C75 after
-# the review of the pull request.
+# the review of the pull request, C78-C81 after its second review.
 RSpec.describe KindeSdk::AgentAuth do
   include AgentAuthHelpers
 
@@ -139,6 +139,17 @@ RSpec.describe KindeSdk::AgentAuth do
       root = build_agent_auth(resource_url: "https://api.example.com/?tenant=docs").config
       expect(root.prm_path).to eq("/.well-known/oauth-protected-resource")
       expect(root.prm_url).to eq("https://api.example.com/.well-known/oauth-protected-resource?tenant=docs")
+    end
+
+    it "C78: refuses a Resource URL with userinfo or a fragment, without repeating it", :aggregate_failures do
+      expect { build_agent_auth(resource_url: "https://user:s3cret@api.example.com/mcp") }.to raise_error(ArgumentError) do |error|
+        expect(error.message).to eq("resource_url must not contain userinfo")
+      end
+      expect { build_agent_auth(resource_url: "https://user@api.example.com/mcp") }.to raise_error(ArgumentError, /userinfo/)
+      expect { build_agent_auth(resource_url: "https://api.example.com/mcp#tools") }
+        .to raise_error(ArgumentError, "resource_url must not contain a fragment")
+      expect(build_agent_auth(resource_url: "https://api.example.com/mcp?tenant=docs").config.resource_url)
+        .to eq("https://api.example.com/mcp?tenant=docs")
     end
 
     it "C71: copies the strings it is given instead of freezing the caller's", :aggregate_failures do
@@ -582,6 +593,20 @@ RSpec.describe KindeSdk::AgentAuth do
       expect(kinde.verify_access_token(token).user_id).to eq("kp_user_1")
     end
 
+    it "C79: takes the scopes Kinde reports over the ones the token lists for itself", :aggregate_failures do
+      wide = sign_token(token_claims("scp" => %w[offline write]))
+
+      stub_introspection(introspection_body("scope" => "offline"))
+      context = kinde.verify_access_token(wide)
+      expect(context.scopes).to eq(["offline"])
+      expect(context.claims).not_to have_key("scp")
+      expect { kinde.require_scope(context, "write") }.to raise_error(KindeSdk::AgentAuth::InsufficientScopeError)
+
+      # Without a scope in the answer, the token's own list is what there is.
+      stub_introspection(introspection_body.reject { |key, _| key == "scope" })
+      expect(kinde.verify_access_token(wide).scopes).to eq(%w[offline write])
+    end
+
     it "C28: raises UnavailableError, never InvalidTokenError, when Kinde gives no verdict", :aggregate_failures do
       outages = {
         "a 500" => -> { stub_introspection("oops", status: 500) },
@@ -662,6 +687,23 @@ RSpec.describe KindeSdk::AgentAuth do
       kinde.revoke_token(token)
       jwt_kinde.verify_access_token(token)
       kinde.authorization_server_metadata(:proxy)
+    end
+  end
+
+  describe "the size of an answer from Kinde" do
+    it "C80: gives up on an answer longer than the limit instead of keeping it", :aggregate_failures do
+      stub_const("KindeSdk::AgentAuth::Http::MAX_BYTES", 2048)
+      padding = "x" * 4096
+
+      stub_introspection(introspection_body("padding" => padding))
+      expect { kinde.verify_access_token(token) }.to raise_error(unavailable_error)
+
+      stub_request(:get, AgentAuthHelpers::JWKS_URL).to_return(status: 200, body: jwks_document.merge(padding: padding).to_json)
+      expect { jwt_kinde.verify_access_token(token) }.to raise_error(unavailable_error)
+
+      # Under the limit, the same calls work.
+      stub_introspection
+      expect(kinde.verify_access_token(token).user_id).to eq("kp_user_1")
     end
   end
 
@@ -886,6 +928,23 @@ RSpec.describe KindeSdk::AgentAuth do
       clock.advance(3601)
       verifier.verify(token)
       expect(a_request(:get, "https://yourbiz.kinde.com/.well-known/jwks")).to have_been_made.times(2)
+    end
+
+    it "C81: imports the keys once per fetch, not once per token", :aggregate_failures do
+      stub_jwks
+      imports = 0
+      allow(JWT::JWK).to receive(:new).and_wrap_original do |original, *arguments|
+        imports += 1
+        original.call(*arguments)
+      end
+      verifier = KindeSdk::AgentAuth::TokenVerifier.new(jwt_kinde.config, clock: AgentAuthHelpers::FakeClock.new)
+
+      verifier.verify(token)
+      after_fetch = imports
+      3.times { expect(verifier.verify(token).user_id).to eq("kp_user_1") }
+
+      expect(after_fetch).to be > 0
+      expect(imports).to eq(after_fetch)
     end
 
     it "C45: refetches the JWKS once for an unknown kid, not on every request", :aggregate_failures do
