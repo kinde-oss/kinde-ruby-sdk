@@ -126,6 +126,8 @@ module AgentClientHelpers # so the constants of the helpers are in scope below
         { logo_uri: "/logo.png" } => /logo_uri.*absolute/,
         { logo_uri: 5 } => /logo_uri/,
         { client_uri: "agent.example.com" } => /client_uri.*absolute/,
+        { client_uri: "https://user:password@agent.example.com/" } => /\Aclient_uri must not contain userinfo\z/,
+        { logo_uri: "https://user@agent.example.com/logo.png" } => /\Alogo_uri must not contain userinfo\z/,
         { client_name: "" } => /client_name/,
         { client_name: "  " } => /client_name/,
         { redirect_uris: [] } => /redirect_uris/,

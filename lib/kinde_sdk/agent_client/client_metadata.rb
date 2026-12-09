@@ -52,12 +52,17 @@ module KindeSdk
 
         private
 
-        # Optional; when given, an absolute http(s) URL ("/logo.png" is not one).
+        # Optional; when given, an absolute http(s) URL ("/logo.png" is not
+        # one) without userinfo: the document is public, and so is all of it.
         def check_page_uri(name, value)
           return if value.nil?
-          return if value.is_a?(String) && %w[http https].include?(Url.parse(value)&.scheme&.downcase)
 
-          raise ArgumentError, "#{name} #{value.inspect} must be an absolute http or https URL"
+          uri = value.is_a?(String) ? Url.parse(value) : nil
+          unless uri && %w[http https].include?(uri.scheme.downcase)
+            raise ArgumentError, "#{name} #{value.inspect} must be an absolute http or https URL"
+          end
+          # The value is not repeated: the userinfo may be a password.
+          raise ArgumentError, "#{name} must not contain userinfo" if uri.userinfo
         end
 
         def check_redirect_uri(redirect_uri, client_id_host)
