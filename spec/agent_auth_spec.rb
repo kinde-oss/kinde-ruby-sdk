@@ -898,7 +898,12 @@ RSpec.describe KindeSdk::AgentAuth do
 
     it "C42: rejects alg none, HS256 and RS512 before any key is fetched", :aggregate_failures do
       # No JWKS stub: a fetch would hit WebMock's net-connect guard.
-      hs256 = JWT.encode(token_claims, AgentAuthHelpers::RSA_KEY.public_key.to_pem, "HS256", { kid: AgentAuthHelpers::KID })
+      # The key-confusion attack: HS256 with the public key as the HMAC secret.
+      # Built by hand, as the jwt gem (3.3.2 and later) refuses to sign such a token.
+      signed = [{ alg: "HS256", typ: "JWT", kid: AgentAuthHelpers::KID }, token_claims]
+               .map { |part| Base64.urlsafe_encode64(JSON.generate(part), padding: false) }.join(".")
+      mac = OpenSSL::HMAC.digest("SHA256", AgentAuthHelpers::RSA_KEY.public_key.to_pem, signed)
+      hs256 = "#{signed}.#{Base64.urlsafe_encode64(mac, padding: false)}"
 
       rejected(unsigned_token)
       rejected(hs256)
