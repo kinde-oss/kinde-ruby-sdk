@@ -146,7 +146,7 @@ module KindeSdk
       # a few seconds later), not a document to hold on to for an hour: no key
       # list, an entry of a known type that the gem cannot import (it would
       # fail for every token, as "invalid token", before the gem ever asked
-      # for a refresh), or no RSA key at all.
+      # for a refresh), a key OpenSSL refuses to build, or no RSA key at all.
       def usable_jwks(document)
         raise UnavailableError, UNUSABLE_JWKS unless document["keys"].is_a?(Array)
 
@@ -159,7 +159,7 @@ module KindeSdk
         # between threads. The gem copies the list and does not change it.
         keys.each(&:verify_key)
         keys.freeze
-      rescue JWT::DecodeError, ArgumentError
+      rescue JWT::DecodeError, ArgumentError, OpenSSL::OpenSSLError
         raise UnavailableError, UNUSABLE_JWKS
       end
 

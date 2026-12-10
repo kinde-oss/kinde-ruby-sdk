@@ -5,7 +5,7 @@ require_relative 'support/agent_auth_helpers'
 # Core of the resource-server helpers for "AI agents and MCP" applications.
 # Case ids C1-C60 are the ones in the approved plan; C61-C65 were added in
 # fix round 1, C66 and C67 in fix round 2, C68 in fix round 3, C69-C75 after
-# the review of the pull request, C78-C81 after its second review.
+# the review of the pull request, C78-C82 after its second review.
 RSpec.describe KindeSdk::AgentAuth do
   include AgentAuthHelpers
 
@@ -1195,6 +1195,16 @@ RSpec.describe KindeSdk::AgentAuth do
       expect(jwt_kinde.verify_access_token(token).user_id).to eq("kp_user_1")
       expect(imported).to include("RSA")
       expect(imported).not_to include("XYZ")
+    end
+
+    # The keys are built when the JWKS is fetched, so a key the gem imports
+    # but OpenSSL then refuses shows up there, as an OpenSSL error.
+    it "C82: treats a key that OpenSSL cannot build as a failed fetch", :aggregate_failures do
+      bad_point = { "kty" => "EC", "kid" => "bad", "crv" => "P-256", "x" => "AA", "y" => "AA" }
+      stub_request(:get, AgentAuthHelpers::JWKS_URL).to_return(answer([bad_point, good_key]))
+
+      expect { jwt_kinde.verify_access_token(token) }
+        .to raise_error(KindeSdk::AgentAuth::UnavailableError, "Kinde returned an unexpected JWKS")
     end
   end
 
