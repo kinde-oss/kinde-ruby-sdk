@@ -5,6 +5,26 @@ All notable changes to the Kinde Ruby SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.0] - 2026-12-11
+
+### Added
+
+#### AI agents and MCP
+- **`KindeSdk::AgentAuth`** protects an MCP server or any Rack app with Kinde access tokens
+  - Verifies tokens by introspection, by JWT signature, or both
+  - Rack middleware that answers with the `WWW-Authenticate` challenge agents expect
+  - Serves the OAuth protected resource metadata document (RFC 9728)
+  - Optional adapter for the `mcp` gem
+- **`KindeSdk::AgentClient`** lets a Ruby agent sign in to a Kinde-protected server
+  - Discovers the authorization server from the resource
+  - Registers by client ID metadata document or dynamic client registration
+  - Authorization code flow with PKCE, token refresh and pluggable token storage
+  - Optional adapter for the `mcp` gem's client
+- See "AI agents and MCP" in the README for setup
+
+### Dependencies
+- No runtime dependency changes. The `mcp` gem is optional and only needed for the two adapters
+
 ## [1.8.0] - 2026-07-16
 
 ### Added
