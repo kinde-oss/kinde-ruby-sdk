@@ -23,5 +23,5 @@ end
 
 group :test do
   gem 'webmock'
-  gem 'mcp', '~> 1.14.0'
+  gem 'mcp', '~> 1.15.0'
 end
